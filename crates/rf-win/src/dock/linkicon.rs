@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -36,10 +36,33 @@ pub fn custom_icon_of(target: &Path, icon_file: &str, icon_index: i32, exists: i
         return None;
     }
     let file = PathBuf::from(icon_file);
-    if program_key(&file) == program_key(target) && icon_index == 0 {
+    if uses_program_icon(target, icon_file, icon_index) {
         return None;
     }
     exists(&file).then_some(LinkIcon { file, index: icon_index })
+}
+
+/// Returns whether a shortcut uses its target executable's own icon resource.
+fn uses_program_icon(target: &Path, icon_file: &str, icon_index: i32) -> bool {
+    icon_index == 0 && program_key(Path::new(icon_file.trim().trim_matches('"'))) == program_key(target)
+}
+
+/// Keeps an executable's own icon ahead of custom shortcut icons for the same target.
+fn record_icon_candidate(
+    target: &Path,
+    icon_file: &str,
+    icon_index: i32,
+    icon: Option<LinkIcon>,
+    found: &mut HashMap<String, LinkIcon>,
+    program_icons: &mut HashSet<String>,
+) {
+    let key = program_key(target);
+    if uses_program_icon(target, icon_file, icon_index) {
+        program_icons.insert(key.clone());
+        found.remove(&key);
+    } else if !program_icons.contains(&key) && let Some(icon) = icon {
+        found.insert(key, icon);
+    }
 }
 
 pub fn icon_source(icon: &LinkIcon) -> IconSource {
@@ -66,8 +89,9 @@ pub fn start_menu_icon(program: &Path) -> Option<IconSource> {
 
 fn rebuild() {
     let mut found = HashMap::new();
+    let mut program_icons = HashSet::new();
     for root in crate::apps_direct::start_menu_roots() {
-        collect(&root, SEARCH_DEPTH, &mut found);
+        collect(&root, SEARCH_DEPTH, &mut found, &mut program_icons);
     }
     if let Ok(mut ix) = index().lock() {
         ix.by_program = found;
@@ -76,14 +100,14 @@ fn rebuild() {
     }
 }
 
-fn collect(dir: &Path, depth: usize, found: &mut HashMap<String, LinkIcon>) {
+fn collect(dir: &Path, depth: usize, found: &mut HashMap<String, LinkIcon>, program_icons: &mut HashSet<String>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let path = entry.path();
         let Ok(kind) = entry.file_type() else { continue };
         if kind.is_dir() {
             if depth > 0 {
-                collect(&path, depth - 1, found);
+                collect(&path, depth - 1, found, program_icons);
             }
             continue;
         }
@@ -91,15 +115,26 @@ fn collect(dir: &Path, depth: usize, found: &mut HashMap<String, LinkIcon>) {
             continue;
         }
         let Some(facts) = super::pins::read_link(&path) else { continue };
-        if let Some(icon) = custom_icon_of(&facts.target, &facts.icon_file, facts.icon_index, |p| p.is_file()) {
-            found.insert(program_key(&facts.target), icon);
-        }
+        let icon = custom_icon_of(&facts.target, &facts.icon_file, facts.icon_index, |p| p.is_file());
+        record_icon_candidate(&facts.target, &facts.icon_file, facts.icon_index, icon, found, program_icons);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_icon_wins_over_custom_icons_for_the_same_target() {
+        let target = Path::new(r"C:\Apps\Browser\browser.exe");
+        let web_app_icon = LinkIcon { file: PathBuf::from(r"C:\Users\u\web-app.ico"), index: 0 };
+        let mut found = HashMap::new();
+        let mut program_icons = HashSet::new();
+        record_icon_candidate(target, r"C:\Users\u\web-app.ico", 0, Some(web_app_icon.clone()), &mut found, &mut program_icons);
+        record_icon_candidate(target, r"C:\Apps\Browser\browser.exe", 0, None, &mut found, &mut program_icons);
+        record_icon_candidate(target, r"C:\Users\u\web-app.ico", 0, Some(web_app_icon), &mut found, &mut program_icons);
+        assert!(!found.contains_key(&program_key(target)));
+    }
 
     #[test]
     fn a_shortcut_with_its_own_picture_names_it() {
