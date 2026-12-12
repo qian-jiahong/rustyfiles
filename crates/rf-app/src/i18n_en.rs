@@ -613,6 +613,12 @@ pub const EN: &[(&str, &str)] = &[
     ("Yılbaşı süsleri açık", "New Year's decorations are on"),
     ("Dock'un adalarında kar, arama kutularında buz var. İstersen Ayarlar › Genel › Sezonsal'dan kapatabilirsin.", "Snow on the Dock's islands, ice on the search fields. You can turn them off in Settings › General › Seasonal."),
     ("Süsleri kapat", "Turn off"),
+    ("rustyfiles artık arka planda hazır bekliyor", "rustyfiles now waits in the background"),
+    (
+        "Pencereyi kapatınca bildirim alanında hazır bekler, klasörler birkaç kat hızlı açılır. İstemezsen buradan kapatabilirsin.",
+        "When you close the window it stays ready in the notification area, so folders open several times faster. You can turn it off here.",
+    ),
+    ("Arka planı kapat", "Turn off"),
     ("Yılbaşı gibi dönemlerin süsleri", "Decorations for seasons like the New Year"),
     ("Uygulamalar solda", "Apps on the left"),
     ("Alttaki Dock'ta uygulamalar ekranın ortası yerine Başlat ve aramanın hemen yanında durur, Windows 10'daki gibi. Dock sağ kenardayken etkisi yoktur.", "On a Dock at the bottom, the apps sit right next to Start and search instead of in the middle of the screen, as on Windows 10. No effect while the Dock is on the right edge."),

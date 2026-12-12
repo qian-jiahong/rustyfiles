@@ -1338,6 +1338,8 @@ pub fn main() {
             ferry::init(cx);
             // the season's decorations say once that they are on, and where they are turned off
             seasonal::notice_once(cx);
+            // an update that turned running in the background on (a settings file from before 1.2.0) says so once
+            background::notice_once(cx);
         }
         // GPUI would quit by itself when the last window closes (QuitMode::Default on Windows):
         // that cut running copies in half and makes background mode impossible. We decide.

@@ -974,6 +974,10 @@ pub struct Settings {
     pub tip_answered_ms: i64,
     /// The one-time move from "details" to "adaptive" (0.3.3) has been made.
     pub adaptive_offered: bool,
+    /// The one-time turn of "run in the background" to on for a file from before 1.2.0 (`migrate`) has been looked at.
+    pub background_offered: bool,
+    /// That turn happened and its notice (`background::notice_once`) is still to be shown.
+    pub background_notice_due: bool,
     pub show_extensions: bool,
     /// Hide shortcut extensions (`.lnk`, `.url`, `.pif`, `.appref-ms`) in folder views even while `show_extensions` is on. Off by default.
     pub hide_shortcut_extensions: bool,
@@ -1796,6 +1800,8 @@ impl Default for Settings {
             tips_waiting: Vec::new(),
             tip_answered_ms: 0,
             adaptive_offered: false,
+            background_offered: false,
+            background_notice_due: false,
             show_extensions: true,
             hide_shortcut_extensions: false,
             keybindings: Default::default(),
@@ -2466,6 +2472,19 @@ impl Settings {
             }
             self.adaptive_offered = true;
         }
+        // Running in the background became a new install's default in 1.2.0, but a file from before keeps the `false` the old default
+        // wrote into it, so nearly nobody who updated got the fast start, and the speed tests people shared showed the slow one. The file
+        // cannot tell "never touched" from "turned off"; what can: before 1.2.0 the switch was off unless someone turned it on, so a
+        // `false` from an install that began then is almost always the old default. Turned on once, with a notice that turns it off again
+        // in one click; kept off where it is a choice: an install that began with 1.2.0 or later, and anyone who answered the tip that
+        // offers it. Test copies never stamp a first start, so they are left alone (the speed test's cold copy keeps it off).
+        if !self.background_offered {
+            if !self.run_in_background && background_off_is_old_default(self.first_start_ms, &self.tips_done) {
+                self.run_in_background = true;
+                self.background_notice_due = true;
+            }
+            self.background_offered = true;
+        }
         // The one dock switch (`dock/parts.rs`): a file with the dock on that came from before it and does not name a part cannot be
         // told from "the user chose this" (a save writes only what changed, so the old `false` defaults were often never written), and
         // nobody is given a keyboard hook or a hidden taskbar by an update: the parts it does not name are held off, the Dock page
@@ -2677,6 +2696,15 @@ impl Settings {
     }
 }
 
+/// When 1.2.0, the first release that runs in the background by default, came out (Unix ms).
+const BACKGROUND_DEFAULT_SINCE_MS: i64 = 1_796_923_978_000;
+
+/// Whether "run in the background" being off says nothing about a choice (see `migrate`): the install began before it was the default,
+/// and the tip offering it was never answered.
+fn background_off_is_old_default(first_start_ms: i64, tips_done: &[String]) -> bool {
+    first_start_ms > 0 && first_start_ms < BACKGROUND_DEFAULT_SINCE_MS && !tips_done.iter().any(|t| t == "background")
+}
+
 /// What this process last knew the settings file to hold (see [`Settings::save`]); `None` before the first `load`.
 static BASELINE: crate::settings_merge::BaselineCell = parking_lot::Mutex::new(None);
 
@@ -2857,6 +2885,35 @@ mod tests {
         assert_eq!(renderer_mode(P::Gpu, true), M::Gpu);
         assert_eq!(renderer_mode(P::Gpu, false), M::Gpu);
         assert_eq!(renderer_mode(P::Cpu, false), M::Cpu);
+    }
+
+    #[test]
+    fn background_is_turned_on_once_where_off_was_the_old_default() {
+        let before = "first_start_ms = 1795000000000\nrun_in_background = false\n";
+        // an install from before 1.2.0: off was the old default, so it is turned on and the notice is due
+        let mut s = super::Settings::parse_lenient(before).unwrap();
+        s.migrate();
+        assert!(s.run_in_background && s.background_notice_due && s.background_offered);
+        // once only: turned off afterwards, it stays off
+        let mut s = super::Settings::parse_lenient(&format!("{before}background_offered = true\n")).unwrap();
+        s.migrate();
+        assert!(!s.run_in_background && !s.background_notice_due);
+        // the tip that offers it was answered: a choice
+        let mut s = super::Settings::parse_lenient(&format!("{before}tips_done = [\"background\"]\n")).unwrap();
+        s.migrate();
+        assert!(!s.run_in_background && !s.background_notice_due);
+        // an install that began with 1.2.0 or later had it on by default: off is a choice
+        let mut s = super::Settings::parse_lenient("first_start_ms = 1797000000000\nrun_in_background = false\n").unwrap();
+        s.migrate();
+        assert!(!s.run_in_background && !s.background_notice_due);
+        // a test copy never stamps a first start (the speed test's cold copy must stay off)
+        let mut s = super::Settings::parse_lenient("run_in_background = false\n").unwrap();
+        s.migrate();
+        assert!(!s.run_in_background && !s.background_notice_due);
+        // on already: nothing to say
+        let mut s = super::Settings::parse_lenient("first_start_ms = 1795000000000\n").unwrap();
+        s.migrate();
+        assert!(s.run_in_background && !s.background_notice_due);
     }
 
     #[test]
