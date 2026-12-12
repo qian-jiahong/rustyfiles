@@ -116,6 +116,8 @@ pub struct Record {
     pub attrs: u32,
     /// The record carries a size (an unnamed data attribute was in it): an extension record may carry it for its base.
     pub has_size: bool,
+    /// The number of the record's security descriptor in `$Secure` (NTFS 3.0+; 0 when the standard information is the old short one).
+    pub security_id: u32,
 }
 
 pub(crate) const ATTR_STANDARD_INFORMATION: u32 = 0x10;
@@ -177,6 +179,10 @@ pub fn parse_record(rec: &[u8], number: u64) -> Option<Record> {
                     r.created = u64_at(v, 0).unwrap_or(0);
                     r.modified = u64_at(v, 8).unwrap_or(0);
                     r.attrs = u32_at(v, 0x20).unwrap_or(0);
+                    // NTFS 3.0's longer standard information names the security descriptor kept in $Secure
+                    if v.len() >= 0x38 {
+                        r.security_id = u32_at(v, 0x34).unwrap_or(0);
+                    }
                 }
             }
             ATTR_FILE_NAME if !non_resident => {
@@ -345,6 +351,9 @@ pub struct Table {
     pub entries: Vec<Entry>,
     pub links: Vec<Link>,
     pool: String,
+    /// The security descriptor number of each folder (record number, `$Secure` id), for a reader that must leave out what a user
+    /// cannot list (the administrator helper, see `rf_elevate`).
+    pub dir_security: Vec<(u32, u32)>,
 }
 
 impl Table {
@@ -366,6 +375,9 @@ impl Table {
             if r.has_size {
                 e.size = r.size;
                 e.flags |= Entry::SIZED;
+            }
+            if r.dir && r.security_id != 0 {
+                self.dir_security.push((number, r.security_id));
             }
         } else if r.has_size && e.flags & Entry::SIZED == 0 && e.size == 0 {
             e.size = r.size;
@@ -470,7 +482,7 @@ pub fn read_volume(volume: &str, cancel: &std::sync::atomic::AtomicBool) -> std:
     let cluster = b.bytes_per_cluster as u64;
     // records beyond the table's size are not records yet
     let total = (mft.size / rs as u64) as usize;
-    let mut t = Table { entries: vec![Entry::default(); total], links: Vec::with_capacity(total + total / 8), pool: String::with_capacity(total * 12) };
+    let mut t = Table { entries: vec![Entry::default(); total], links: Vec::with_capacity(total + total / 8), pool: String::with_capacity(total * 12), dir_security: Vec::new() };
     // The disk reads the next piece while the one before is parsed, and a piece is parsed on every core: one thread doing both took
     // 9 s for a C: drive of 5.4 million records, the disk alone can read the table in about two.
     const CHUNK: usize = 16 << 20;
@@ -531,6 +543,106 @@ pub fn read_volume(volume: &str, cancel: &std::sync::atomic::AtomicBool) -> std:
     Ok(t)
 }
 
+/// The `$SDS` stream of `$Secure` (record 9): every security descriptor of the volume, by its id. The stream is read in whole; it is
+/// a few MB on a system drive. Needs administrator rights, like [`read_volume`].
+pub fn read_security_descriptors(volume: &str) -> std::io::Result<std::collections::HashMap<u32, Vec<u8>>> {
+    use std::io::{Error, ErrorKind};
+    use std::os::windows::fs::{FileExt, OpenOptionsExt};
+    const SECURE_RECORD: u64 = 9;
+    let bad = |what: &str| Error::new(ErrorKind::InvalidData, what.to_string());
+    let file = std::fs::OpenOptions::new().read(true).share_mode(7).open(format!(r"\\.\{volume}"))?;
+    let mut boot = Aligned::new(4096);
+    file.seek_read(boot.slice(4096), 0)?;
+    let b = Boot::parse(boot.slice(4096)).ok_or_else(|| bad("not an NTFS volume"))?;
+    let rs = b.record_size as usize;
+    let sector = b.bytes_per_sector as usize;
+    let cluster = b.bytes_per_cluster as u64;
+    // the first records of the table lie together at its start (the MFT's mirror copies them), so record 9 is at a fixed offset
+    let at = b.mft_lcn * cluster + SECURE_RECORD * rs as u64;
+    let aligned_at = at / sector as u64 * sector as u64;
+    let span = ((at - aligned_at) as usize + rs).div_ceil(sector) * sector;
+    let mut buf = Aligned::new(span.max(4096));
+    file.seek_read(buf.slice(span), aligned_at)?;
+    let skip = (at - aligned_at) as usize;
+    let rec = &mut buf.slice(span)[skip..skip + rs];
+    if !fixup(rec, sector) {
+        return Err(bad("$Secure's record is damaged"));
+    }
+    let (runs, size) = named_data_runs(rec, "$SDS").ok_or_else(|| bad("$Secure has no $SDS stream"))?;
+    // (a damaged size must not make the read run away: $SDS is a few MB, 256 MB is far above any volume's)
+    if size > 256 << 20 {
+        return Err(bad("$SDS is implausibly large"));
+    }
+    let mut data = Vec::with_capacity(size as usize);
+    for (start, count) in runs {
+        if data.len() as u64 >= size {
+            break;
+        }
+        let len = (count * cluster) as usize;
+        match start {
+            Some(lcn) => {
+                let mut piece = Aligned::new(len);
+                let got = file.seek_read(piece.slice(len), lcn * cluster)?;
+                data.extend_from_slice(&piece.slice(len)[..got]);
+            }
+            None => data.resize(data.len() + len, 0),
+        }
+    }
+    data.truncate(size as usize);
+    Ok(parse_sds(&data))
+}
+
+/// The run list and the real size of the non-resident data stream `name` of a record.
+fn named_data_runs(rec: &[u8], name: &str) -> Option<(Vec<(Option<u64>, u64)>, u64)> {
+    let used = (u32_at(rec, 0x18)? as usize).min(rec.len());
+    let mut at = u16_at(rec, 0x14)? as usize;
+    let want: Vec<u16> = name.encode_utf16().collect();
+    while at + 16 <= used {
+        let kind = u32_at(rec, at)?;
+        let len = u32_at(rec, at + 4)? as usize;
+        if kind == ATTR_END || len < 16 || at + len > used {
+            return None;
+        }
+        let a = &rec[at..at + len];
+        let name_len = a[9] as usize;
+        if kind == ATTR_DATA && a[8] != 0 && name_len == want.len() {
+            let name_off = u16_at(a, 0x0A)? as usize;
+            let units: Vec<u16> = (0..name_len).filter_map(|i| u16_at(a, name_off + i * 2)).collect();
+            if units == want {
+                let off = u16_at(a, 0x20)? as usize;
+                return Some((runs(a.get(off..)?)?, u64_at(a, 0x30)?));
+            }
+        }
+        at += len;
+    }
+    None
+}
+
+/// The security descriptors of a `$SDS` stream by their id. Each entry is a 20-byte header (hash, id, its own offset in the stream,
+/// its length with the header) and the self-relative descriptor, 16-byte aligned; the stream is written in 256 KiB blocks, each
+/// followed by a mirror copy, and an entry never crosses a block, so an empty header means: go on at the next block.
+pub fn parse_sds(data: &[u8]) -> std::collections::HashMap<u32, Vec<u8>> {
+    const BLOCK: usize = 0x40000;
+    const HEADER: usize = 20;
+    let mut out = std::collections::HashMap::new();
+    let mut pos = 0usize;
+    while pos + HEADER <= data.len() {
+        let id = u32_at(data, pos + 4).unwrap_or(0);
+        let own = u64_at(data, pos + 8).unwrap_or(0);
+        let len = u32_at(data, pos + 16).unwrap_or(0) as usize;
+        if len < HEADER || own != pos as u64 || pos + len > data.len() {
+            // nothing more in this block (or the mirror copy of one): the next block
+            pos = (pos / BLOCK + 1) * BLOCK;
+            continue;
+        }
+        if id != 0 {
+            out.entry(id).or_insert_with(|| data[pos + HEADER..pos + len].to_vec());
+        }
+        pos += len.div_ceil(16) * 16;
+    }
+    out
+}
+
 /// A buffer aligned to 4096 bytes (any sector size divides it).
 struct Aligned {
     mem: Vec<u8>,
@@ -552,6 +664,44 @@ impl Aligned {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// One `$SDS` entry: header (hash, id, offset, length) and a made-up descriptor body.
+    fn sds_entry(id: u32, at: usize, body: &[u8]) -> Vec<u8> {
+        let len = 20 + body.len();
+        let mut e = Vec::new();
+        e.extend_from_slice(&0u32.to_le_bytes());
+        e.extend_from_slice(&id.to_le_bytes());
+        e.extend_from_slice(&(at as u64).to_le_bytes());
+        e.extend_from_slice(&(len as u32).to_le_bytes());
+        e.extend_from_slice(body);
+        e.resize(len.div_ceil(16) * 16, 0);
+        e
+    }
+
+    #[test]
+    fn the_security_descriptors_are_read_by_id_and_the_mirror_block_is_skipped() {
+        let mut data = Vec::new();
+        let a = sds_entry(256, 0, &[1, 2, 3]);
+        data.extend_from_slice(&a);
+        let b = sds_entry(257, data.len(), &[4; 40]);
+        data.extend_from_slice(&b);
+        // the rest of the first 256 KiB block is empty; the second block is its mirror (offsets name the first block); the third holds a new one
+        data.resize(0x40000, 0);
+        let mut mirror = a.clone();
+        mirror.extend_from_slice(&b);
+        data.extend_from_slice(&mirror);
+        data.resize(0x80000, 0);
+        data.extend_from_slice(&sds_entry(300, 0x80000, &[9, 9]));
+        let m = parse_sds(&data);
+        assert_eq!(m.len(), 3);
+        assert_eq!(m[&256], vec![1, 2, 3]);
+        assert_eq!(m[&257], vec![4; 40]);
+        assert_eq!(m[&300], vec![9, 9]);
+        // a damaged length never reads past the end
+        let mut broken = sds_entry(1, 0, &[0; 8]);
+        broken[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(parse_sds(&broken).is_empty());
+    }
 
     /// The first records' numbers on every NTFS volume: the root folder is record 5.
     pub const ROOT: u64 = 5;

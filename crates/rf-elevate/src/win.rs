@@ -20,8 +20,8 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeServerProcessId, PIPE_READMODE_BYTE, PeekNamedPipe, PIPE_REJECT_REMOTE_CLIENTS,
-    PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeServerProcessId, ImpersonateNamedPipeClient, PIPE_READMODE_BYTE, PeekNamedPipe,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
 };
 use windows::Win32::System::IO::CancelIoEx;
 use windows::Win32::System::TaskScheduler::{ITaskFolder, ITaskService, TASK_CREATE_OR_UPDATE, TASK_LOGON_INTERACTIVE_TOKEN, TaskScheduler};
@@ -309,12 +309,60 @@ fn is_fixed_ntfs(letter: char) -> bool {
 /// Answers `mft <letter>`: reads the volume's file table and streams the names back ([`wire`]). Never writes anything to disk.
 /// While it reads, a watcher notices that the app closed its end of the pipe (or that the time limit passed) and stops the read.
 /// A panic inside the reader is caught: it ends this answer, not the helper.
+/// The token of the program at the other end of the pipe, as an identification token (the app connects with
+/// `SECURITY_IDENTIFICATION`, enough to check an access for it, not to act as it). Closed with the guard.
+struct ClientToken(HANDLE);
+
+impl Drop for ClientToken {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+fn client_token(pipe: HANDLE) -> Option<ClientToken> {
+    use windows::Win32::Security::RevertToSelf;
+    use windows::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+    unsafe {
+        ImpersonateNamedPipeClient(pipe).ok()?;
+        let mut token = HANDLE::default();
+        let got = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token);
+        // (back to the helper's own rights before anything else, whatever the token call did)
+        let _ = RevertToSelf();
+        got.ok()?;
+        Some(ClientToken(token))
+    }
+}
+
+/// Whether `token` may list a folder that has the self-relative security descriptor `sd`.
+fn may_list(sd: &[u8], token: &ClientToken) -> bool {
+    use windows::Win32::Security::{AccessCheck, GENERIC_MAPPING, IsValidSecurityDescriptor, PRIVILEGE_SET};
+    use windows::Win32::Storage::FileSystem::{FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_LIST_DIRECTORY};
+    let psd = PSECURITY_DESCRIPTOR(sd.as_ptr() as *mut _);
+    if sd.len() < 20 || !unsafe { IsValidSecurityDescriptor(psd) }.as_bool() {
+        return false;
+    }
+    let mapping = GENERIC_MAPPING { GenericRead: FILE_GENERIC_READ.0, GenericWrite: FILE_GENERIC_WRITE.0, GenericExecute: FILE_GENERIC_EXECUTE.0, GenericAll: FILE_ALL_ACCESS.0 };
+    let mut privileges = [0u8; 256];
+    let mut privileges_len = privileges.len() as u32;
+    let (mut granted, mut status) = (0u32, windows::core::BOOL(0));
+    let checked = unsafe {
+        AccessCheck(psd, token.0, FILE_LIST_DIRECTORY.0, &mapping, Some(privileges.as_mut_ptr() as *mut PRIVILEGE_SET), &mut privileges_len, &mut granted, &mut status)
+    };
+    checked.is_ok() && status.as_bool()
+}
+
 fn serve_mft(pipe: HANDLE, letter: char) {
     let out = PipeIo { h: pipe, stop: None };
     if !is_fixed_ntfs(letter) {
         let _ = wire::write_error(out, wire::code::NOT_NTFS);
         return;
     }
+    // Only what the caller could list as itself goes out (see `listable_folders`): without its token, or without the volume's
+    // security descriptors, nothing does (the app walks the folders instead).
+    let Some(token) = client_token(pipe) else {
+        let _ = wire::write_error(out, wire::code::READ_FAILED);
+        return;
+    };
     let cancel = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicBool::new(false));
     let addr = pipe.0 as usize;
@@ -337,8 +385,13 @@ fn serve_mft(pipe: HANDLE, letter: char) {
     let _ = watcher.join();
     match read {
         Ok(Ok(table)) => {
+            let Ok(descriptors) = crate::mft::read_security_descriptors(&format!("{letter}:")) else {
+                let _ = wire::write_error(out, wire::code::READ_FAILED);
+                return;
+            };
+            let shown = crate::listable_folders(&table, &mut |id| descriptors.get(&id).is_some_and(|sd| may_list(sd, &token)));
             // (a write that fails: the app went away; nothing left to do)
-            let _ = crate::send_table(&table, letter, out);
+            let _ = crate::send_table(&table, letter, &shown, out);
         }
         Ok(Err(_)) => {
             let code = if cancel.load(Ordering::Relaxed) { wire::code::CANCELLED } else { wire::code::READ_FAILED };
@@ -402,8 +455,25 @@ fn save_shortcut_com(path: &Path, d: &crate::ShortcutDetails) -> windows::core::
         let mut buf = vec![0u16; 32768];
         let mut fd = WIN32_FIND_DATAW::default();
         let _ = link.GetPath(&mut buf, &mut fd, SLGP_RAWPATH);
-        if !d.target.is_empty() && from_wide(&buf) != d.target {
-            link.SetPath(PCWSTR(wide_str(&d.target).as_ptr()))?;
+        let old_target = from_wide(&buf);
+        let mut args_buf = vec![0u16; 32768];
+        let _ = link.GetArguments(&mut args_buf);
+        let old_args = from_wide(&args_buf);
+        let mut dir_buf = vec![0u16; 32768];
+        let _ = link.GetWorkingDirectory(&mut dir_buf);
+        let old_dir = from_wide(&dir_buf);
+        let new_target = if d.target.is_empty() { old_target.clone() } else { d.target.clone() };
+        // What a shortcut starts is a command line, and a shortcut shared by all users is started by every user (those in the common
+        // Startup folder at every sign-in). The pipe takes requests from any program of this user, so a change of what it starts is
+        // never made silently: this helper asks in its own window, which runs with administrator rights, so that no program of the
+        // user can press its buttons (Windows keeps a lower program's input away from it). Reported privately.
+        if new_target != old_target || d.args != old_args || d.working_dir != old_dir {
+            if !confirm_shortcut_change(path, &old_target, &old_args, &new_target, &d.args, &d.working_dir) {
+                return Err(windows::core::Error::new(windows::Win32::Foundation::E_ACCESSDENIED, "the change was not confirmed"));
+            }
+        }
+        if new_target != old_target {
+            link.SetPath(PCWSTR(wide_str(&new_target).as_ptr()))?;
         }
         link.SetArguments(PCWSTR(wide_str(&d.args).as_ptr()))?;
         link.SetWorkingDirectory(PCWSTR(wide_str(&d.working_dir).as_ptr()))?;
@@ -427,6 +497,46 @@ fn save_shortcut_com(path: &Path, d: &crate::ShortcutDetails) -> windows::core::
         file.Save(PCWSTR(w.as_ptr()), true)?;
     }
     Ok(())
+}
+
+/// Asks, in the helper's own window, whether a shortcut shared by all users may start something else from now on. Turkish when
+/// Windows' display language is Turkish, else English (the helper carries no translations).
+fn confirm_shortcut_change(path: &Path, old_target: &str, old_args: &str, target: &str, args: &str, dir: &str) -> bool {
+    use windows::Win32::Globalization::GetUserDefaultUILanguage;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_SYSTEMMODAL, MB_TOPMOST, MB_YESNO, MessageBoxW,
+    };
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let turkish = unsafe { GetUserDefaultUILanguage() } & 0x3FF == 0x1F;
+    let line = |t: &str, a: &str| if a.is_empty() { t.to_string() } else { format!("{t} {a}") };
+    let (title, text) = if turkish {
+        (
+            "rustyfiles yönetici yardımcısı",
+            format!(
+                "Tüm kullanıcıların kısayolu \"{name}\" değiştirilmek isteniyor.\n\nŞimdi başlattığı:\n{}\n\nBundan sonra başlatacağı:\n{}\nÇalışma klasörü: {dir}\n\nBu değişikliği siz mi yaptınız? Emin değilseniz Hayır'a basın.",
+                line(old_target, old_args),
+                line(target, args)
+            ),
+        )
+    } else {
+        (
+            "rustyfiles administrator helper",
+            format!(
+                "A program wants to change the shortcut \"{name}\", which all users share.\n\nIt starts now:\n{}\n\nIt would start from now on:\n{}\nStart in: {dir}\n\nDid you make this change? If you are not sure, choose No.",
+                line(old_target, old_args),
+                line(target, args)
+            ),
+        )
+    };
+    let answer = unsafe {
+        MessageBoxW(
+            None,
+            &HSTRING::from(text),
+            &HSTRING::from(title),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND | MB_SYSTEMMODAL,
+        )
+    };
+    answer == IDYES
 }
 
 fn serve_shortcut(pipe: HANDLE, req: &crate::ShortcutSave) {

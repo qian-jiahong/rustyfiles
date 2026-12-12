@@ -29,6 +29,33 @@ static NOTE: Mutex<Option<SharedString>> = Mutex::new(None);
 /// While Windows' prompt is open or the helper is being set up (the switch is not turned again meanwhile).
 static BUSY: AtomicBool = AtomicBool::new(false);
 
+/// The helper set up for this user is older than this build's: the window's notice strip asks to update it (`notices`).
+///
+/// WHY: the helper is a copy in Program Files that a scheduled task runs; an update of rustyfiles does not touch it. A helper with a
+/// fault fixed in a newer build (version 4: a shortcut's command changed without asking, a file table sent whole to any program of
+/// the user, reported privately) stays registered and answers any program of the user until it is set up again, which takes
+/// Windows' prompt. So the app asks, once per start, and says so until it is done or the switch is turned off.
+pub static OUTDATED: AtomicBool = AtomicBool::new(false);
+
+/// Asks the helper its version when the switch is on (blocking: it starts the helper's task; not on the interface's thread).
+pub fn check_version() {
+    refresh_state();
+    if !ON.load(Ordering::Relaxed) {
+        OUTDATED.store(false, Ordering::Relaxed);
+        return;
+    }
+    match rf_elevate::win::call(&rf_elevate::Request::Version).map(|a| rf_elevate::parse_version_answer(&a)) {
+        Ok(Some((v, _))) if v < rf_elevate::HELPER_VERSION => {
+            log::warn!("admin helper: version {v} is set up, this build needs {}; the window asks to update it", rf_elevate::HELPER_VERSION);
+            OUTDATED.store(true, Ordering::Relaxed);
+        }
+        // (a helper too old to answer a version at all is older still)
+        Ok(None) => OUTDATED.store(true, Ordering::Relaxed),
+        Ok(Some(_)) => OUTDATED.store(false, Ordering::Relaxed),
+        Err(e) => log::info!("admin helper: no answer to the version question ({e:?})"),
+    }
+}
+
 /// Reads whether the switch is on (off the interface's thread: it asks the task service).
 pub fn refresh_state() {
     let on = rf_elevate::win::user_sid().is_some_and(|sid| rf_elevate::win::task_exists(&sid));
@@ -206,6 +233,10 @@ pub fn toggle(on: bool, cx: &mut App) {
     });
     cx.spawn(async move |cx| {
         let o = work.await;
+        // set up again (or removed): whatever was old is gone; a prompt that was declined leaves it for the next start to ask again
+        if matches!(o, Outcome::Ready | Outcome::Limited | Outcome::Removed) {
+            OUTDATED.store(false, Ordering::Relaxed);
+        }
         *NOTE.lock() = Some(words(o));
         BUSY.store(false, Ordering::Relaxed);
         cx.update(|cx| cx.refresh_windows());

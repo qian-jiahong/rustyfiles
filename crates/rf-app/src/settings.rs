@@ -976,7 +976,7 @@ pub struct Settings {
     pub adaptive_offered: bool,
     /// The one-time turn of "run in the background" to on for a file from before 1.2.0 (`migrate`) has been looked at.
     pub background_offered: bool,
-    /// That turn happened and its notice (`background::notice_once`) is still to be shown.
+    /// That turn happened and its notice (`notices`, a strip at the window's foot) is still to be shown.
     pub background_notice_due: bool,
     pub show_extensions: bool,
     /// Hide shortcut extensions (`.lnk`, `.url`, `.pif`, `.appref-ms`) in folder views even while `show_extensions` is on. Off by default.
@@ -1160,9 +1160,12 @@ pub struct Settings {
     /// update turned on holds (`seasonal::SEASON`). On: outside a season it changes nothing, and a seasonal touch nobody turns on is a
     /// touch nobody sees. Settings > General > Seasonal.
     pub seasonal_decor: bool,
-    /// The first day of the season whose notice was shown (`seasonal::notice_once`, "2026-12-10"): each season says once that its
-    /// decorations are on and where they are turned off.
+    /// No longer read: the first day of the season whose Windows notification was sent ("2026-12-10"). Kept so that files that carry it
+    /// load as they are.
     pub seasonal_notice: String,
+    /// The first day of the season whose notice strip (`notices`) was answered. `seasonal_notice` stamped a Windows notification that
+    /// was not seen in shell mode, so the strip has a stamp of its own.
+    pub seasonal_strip_seen: String,
     pub show_toolbar: bool,
     pub show_statusbar: bool,
     /// Show the combined duration of selected video/audio files in the status bar. Off by default.
@@ -1652,6 +1655,11 @@ pub struct Settings {
     /// Leaves rustyfiles' desktop cover transparent so live wallpaper / widget apps (Wallpaper Engine, Lively, Rainmeter) show
     /// behind the icons, and starts the shell-mode `Progman` / `WorkerW` host when Explorer is not running (issues #1310, #961, #332).
     pub desktop_live_wallpaper: bool,
+    /// `desktop_live_wallpaper` was turned on by itself once, because Wallpaper Engine or Lively was seen running (`shell::cover`), or
+    /// that was looked at and the user had it on already. Never again after that: turned off later, it is the user's choice.
+    pub live_wallpaper_offered: bool,
+    /// That turn happened and its notice (`notices`) is still to be shown.
+    pub live_wallpaper_notice_due: bool,
     /// A request, taken once: the next time rustyfiles' own desktop starts, it takes the icon positions of Windows' desktop again (as the
     /// first start does) and clears this. Off by itself afterwards.
     pub desktop_copy_windows: bool,
@@ -1879,6 +1887,7 @@ impl Default for Settings {
             text_percent: 100,
             seasonal_decor: true,
             seasonal_notice: String::new(),
+            seasonal_strip_seen: String::new(),
             show_toolbar: true,
             show_statusbar: true,
             statusbar_media_duration: false,
@@ -2074,6 +2083,8 @@ impl Default for Settings {
             desktop_show_icons: Default::default(),
             desktop_corner_radius: 0,
             desktop_live_wallpaper: false,
+            live_wallpaper_offered: false,
+            live_wallpaper_notice_due: false,
             desktop_copy_windows: false,
             ferry_enabled: false,
             ferry_visibility: FerryVisibility::Trusted,
