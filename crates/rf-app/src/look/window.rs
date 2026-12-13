@@ -705,6 +705,9 @@ impl Render for LookWindow {
                 if m.control || m.alt || m.shift || m.platform {
                     if v.viewer.on_key(k, m, window, cx) {
                         cx.notify();
+                    } else if k == "w" && m.control && !m.alt && !m.shift && !m.platform {
+                        // Ctrl+W closes what is being looked at, as in a browser or an image viewer (issue 2292)
+                        window.remove_window();
                     } else if k == "c" && m.control && !m.alt && !m.shift && !m.platform {
                         // Ctrl+C copies what is selected in the text the toolkit draws (Markdown, an e-mail); the toolkit's own Ctrl+C
                         // works only while that text has the keyboard focus, which this window's own focus can take back (when it comes to the

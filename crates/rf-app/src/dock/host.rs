@@ -746,6 +746,11 @@ pub fn claim_active(mon: MonId, cx: &mut App) -> bool {
     active(cx) == mon
 }
 
+/// Whether the dock on this monitor is hidden for a full-screen program.
+pub(super) fn is_fullscreen_on(mon: MonId, cx: &App) -> bool {
+    cx.try_global::<Host>().and_then(|h| h.dock(mon)).is_some_and(|d| d.fullscreen)
+}
+
 /// A panel is being opened on this monitor.
 pub(super) fn force_active(mon: MonId, cx: &mut App) {
     if let Some(h) = host_mut(cx)
@@ -2333,6 +2338,7 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
     super::gaps::on_settings(cx);
     super::bin_feed::on_settings(cx);
     super::band_backdrop::on_settings(cx);
+    super::hyperisland::on_settings(cx);
 }
 
 /// Does the pieces of work a [`Redo`] lists, in the order `Redo::steps` gives them (so what the dock does while a slider is dragged,
@@ -2478,6 +2484,10 @@ fn open_island<V: Render + 'static>(
         is_resizable: false,
         is_minimizable: false,
         window_background: WindowBackgroundAppearance::Transparent,
+        // An island is never the active window, and GPUI draws such a window at 30 frames a second unless the pointer moves over
+        // it: the island shrinking back from a panel closed by a click elsewhere ("Panels grow out of the islands") ran in steps
+        // (issue 2119). The islands draw only when something on them changes, so this costs nothing while they rest.
+        inactive_frame_interval: None,
         ..Default::default()
     };
     // the view the caller asked for; for a framed island it is the frame's child, not the window's root
@@ -2635,6 +2645,8 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     super::corners::start(cx);
     // the room between the islands as a right-click target (nothing runs while the setting is off)
     super::gaps::on_settings(cx);
+    // HyperIsland (nothing runs while the setting is off)
+    super::hyperisland::on_settings(cx);
     // the Recycle Bin's icon follows the bin (nothing runs while the bin is hidden)
     super::bin_feed::on_settings(cx);
     // the thin dock first so `ThinHost` is ready before `band_backdrop::start` reads its state (issue 1065)

@@ -106,6 +106,7 @@ mod properties_view;
 mod quick_commands;
 mod quick_search;
 mod quicklook;
+mod run_mode;
 mod run_names;
 mod settings_rows;
 mod search_kinds;
@@ -704,6 +705,12 @@ pub(crate) fn start_mark(step: &str) {
 }
 
 pub fn main() {
+    // `--delete-shared-desktop <path>...`: the elevated copy that deletes items of the Public Desktop after Windows' administrator
+    // prompt, and nothing else: before the wait for an older copy and every other start-up step (see rf_win::desktop::shared_delete)
+    if std::env::args().nth(1).as_deref() == Some(rf_win::desktop::shared_delete::ARG) {
+        let rest: Vec<String> = std::env::args().skip(2).collect();
+        std::process::exit(rf_win::desktop::shared_delete::helper_main(&rest));
+    }
     start_mark("main");
     shell::timing::mark("main");
     wait_for_the_old_one();
