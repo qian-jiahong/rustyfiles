@@ -83,13 +83,14 @@ fn unregister_app(classes_root: &str) {
     let Ok(base) = CURRENT_USER.create(classes_root) else { return };
     let _ = base.remove_tree(PROGID);
     for e in ARCHIVE_EXTS {
-        if let Ok(k) = base.open(format!(r"{e}\OpenWithProgids")) {
+        // (`open` is read-only in windows-registry, so removing a value through it failed silently: issue 2194)
+        if let Ok(k) = base.options().read().write().open(format!(r"{e}\OpenWithProgids")) {
             let _ = k.remove_value(PROGID);
         }
     }
     let root = software_root(classes_root);
     let _ = CURRENT_USER.remove_tree(format!(r"{root}\rustyfiles"));
-    if let Ok(k) = CURRENT_USER.open(format!(r"{root}\RegisteredApplications")) {
+    if let Ok(k) = CURRENT_USER.options().read().write().open(format!(r"{root}\RegisteredApplications")) {
         let _ = k.remove_value(APP_NAME);
     }
 }
@@ -285,6 +286,36 @@ pub fn should_forward_to_explorer(arg: &str) -> bool {
     !a.is_empty() && (a.starts_with("::") || a.starts_with("shell:") || !std::path::Path::new(a).is_dir())
 }
 
+/// Opens a place of the shell (`::{CLSID}`, `shell:...`: Control Panel, Fonts, Credential Manager) in File Explorer through
+/// Explorer's own "open in new window" verb, whose handler is Explorer's and never ours. True when Windows took it.
+///
+/// WHY (issue 2273: with rustyfiles as the default file manager, Control Panel and its pages opened only every other time). They
+/// were handed back as `explorer.exe ::{CLSID}`; with Explorer as the shell that comes back through `Folder\shell\open`, which
+/// is ours, and the loop guard then dropped it. Measured here: three opens of Control Panel through this verb, three windows, and
+/// rustyfiles never called.
+pub fn open_place_in_explorer(arg: &str) -> bool {
+    use windows::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
+    use windows::core::{PCWSTR, w};
+    let file = crate::wide::wide(arg.trim().trim_matches('"'));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpVerb: w!("opennewwindow"),
+        lpFile: PCWSTR(file.as_ptr()),
+        nShow: windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    crate::shell::ensure_com();
+    // SAFETY: the strings outlive the call; `info` is set up as the API asks.
+    unsafe { ShellExecuteExW(&mut info) }.is_ok()
+}
+
+/// Whether `arg` names a place of the shell rather than a path (`::{CLSID}...`, `shell:...`).
+pub fn is_shell_place(arg: &str) -> bool {
+    let a = arg.trim().trim_matches('"');
+    a.starts_with("::") || a.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("shell:"))
+}
+
 /// Explorer opens folders through the same `Folder\shell\open` verb we take over, so an
 /// argument we hand to it can come straight back (a server root like `\\nas`, a folder that
 /// looked like a file). Forwards are remembered for a few seconds to break such a loop.
@@ -377,6 +408,11 @@ mod tests {
         assert!(CURRENT_USER.open(format!(r"{root}\{}\command", ARCHIVE_VERBS[0])).is_ok());
         let _ = CURRENT_USER.remove_tree(format!(r"Software\rustyfiles-test-{}", std::process::id()));
         assert!(should_forward_to_explorer("::{26EE0668-A00A-44D7-9371-BEB064C98683}"));
+        assert!(is_shell_place("::{26EE0668-A00A-44D7-9371-BEB064C98683}"));
+        assert!(is_shell_place("\"shell:::{26EE0668-A00A-44D7-9371-BEB064C98683}\""));
+        assert!(is_shell_place("Shell:Fonts"));
+        assert!(!is_shell_place(r"C:\Users"));
+        assert!(!is_shell_place(r"\\nas\share"));
         assert!(!should_forward_to_explorer(r"C:\Windows"));
     }
 
@@ -410,5 +446,21 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 8); // bounded
         let _ = std::fs::remove_file(&log);
+    }
+
+    /// Issue 2194: turning the registration off removes what registration wrote outside the
+    /// PROGID tree too: each extension's `OpenWithProgids` value and the `RegisteredApplications`
+    /// entry. (`Key::open` is read-only in windows-registry, so removing through it failed silently.)
+    #[test]
+    fn disable_removes_the_archive_registration_values() {
+        let root = format!(r"Software\rustyfiles-test-unreg-{}\Classes", std::process::id());
+        let software = format!(r"Software\rustyfiles-test-unreg-{}", std::process::id());
+        enable(r"C:\x\rustyfiles.exe", &root).unwrap();
+        assert!(CURRENT_USER.open(format!(r"{root}\.zip\OpenWithProgids")).and_then(|k| k.get_string(PROGID)).is_ok());
+        assert!(CURRENT_USER.open(format!(r"{software}\RegisteredApplications")).and_then(|k| k.get_string(APP_NAME)).is_ok());
+        disable(&root).unwrap();
+        assert!(CURRENT_USER.open(format!(r"{root}\.zip\OpenWithProgids")).and_then(|k| k.get_string(PROGID)).is_err(), "the .zip OpenWithProgids value stays");
+        assert!(CURRENT_USER.open(format!(r"{software}\RegisteredApplications")).and_then(|k| k.get_string(APP_NAME)).is_err(), "the RegisteredApplications entry stays");
+        let _ = CURRENT_USER.remove_tree(software);
     }
 }
