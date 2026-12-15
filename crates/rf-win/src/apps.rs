@@ -136,7 +136,7 @@ fn package_family(full_name: &str) -> Option<String> {
 }
 
 /// Find the package manifest that owns a target and resolve its application ID.
-fn package_app_id_for_target(target: &Path) -> Option<String> {
+pub(crate) fn package_app_id_for_target(target: &Path) -> Option<String> {
     let (root, full_name) = target.ancestors().find_map(|root| {
         let manifest = root.join("AppxManifest.xml");
         if !manifest.is_file() {

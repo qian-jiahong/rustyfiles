@@ -244,6 +244,15 @@ fn pin_matches_with_apps_folder(pin: &PinnedApp, group: &str, tasks: &[Task], ap
     {
         return true;
     }
+    // Windows can give a packaged window a process-specific AppUserModelID instead of its manifest AUMID. Resolve the executable
+    // through the package manifest so the package pin can still claim the window.
+    if let Some(id) = pin.aumid.as_deref().filter(|id| looks_packaged(id))
+        && tasks.iter().filter_map(|task| task.exe.as_deref()).any(|exe| {
+            crate::apps::package_app_id_for_target(exe).is_some_and(|package_id| package_id.eq_ignore_ascii_case(id))
+        })
+    {
+        return true;
+    }
     // Two windows with different AppUserModelIDs can share a browser executable (Firefox site apps do this too). In that case the
     // launch command, rather than the executable alone, must identify the app; otherwise one app's pin can take the other's window.
     let has_app_id = tasks.iter().any(|t| t.app_id.is_some());
