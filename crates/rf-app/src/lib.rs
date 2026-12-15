@@ -110,6 +110,7 @@ mod quick_jump;
 mod quick_search;
 mod quicklook;
 mod run_mode;
+mod seer;
 mod run_names;
 mod settings_rows;
 mod search_kinds;
@@ -943,6 +944,7 @@ pub fn main() {
     // (`--hd-follow=` is not a folder either: it was handed to Explorer, which opened Documents, and the download was never shown)
     let arg = arg.filter(|_| !new_window && !downloads_window && hd_follow.is_none());
     let win_e = arg.as_deref() == Some(workspace::WIN_E_ARG);
+    let explicit_this_pc = win_e || arg.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(workspace::WIN_E_PLACE));
     // Keep the existing This PC target when Win+E starts a fresh process.
     let arg = if win_e { Some(workspace::WIN_E_PLACE.to_string()) } else { arg };
     // several folders on the command line (issue 125): a first one that is gone (moved, renamed) is passed over, not handed to Explorer
@@ -1345,6 +1347,11 @@ pub fn main() {
                 installer::count_start(cx);
                 donate::refresh();
                 start_mark("opening the window");
+                let start = if explicit_this_pc {
+                    start
+                } else {
+                    start.filter(|l| !(*l == Location::Home && workspace::startup_folder(cx.global::<settings::Settings>()).is_some()))
+                };
                 open_main_window(if open_look_settings { Some(Location::Settings) } else { start }, None, None, cx);
                 start_mark("window opened");
                 fast_start::remember(cx);

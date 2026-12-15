@@ -249,7 +249,17 @@ fn apply_start_app(app: &rf_win::apps::App) -> Result<Changed, ownpins::ChangeEr
 }
 
 fn apply(app: &DockApp, pin: bool) -> Result<Changed, ownpins::ChangeError> {
-    apply_with(|f| if pin { f.pin(app) } else { f.unpin(app) })
+    let resolved = if pin && matches!(app.launch.as_ref(), Some(rf_win::dock::Launch::Exe { .. } | rf_win::dock::Launch::Link(_))) {
+        rf_win::dock::startdrag::pin_from_apps_folder(&app.key).map(|p| {
+            let mut pin = ownpins::OwnPin::from_pinned(&p);
+            // The AppsFolder ID is the running group identity; keep it even when its shortcut omits or differs in its AppUserModelID.
+            pin.aumid = Some(app.key.to_lowercase());
+            pin
+        })
+    } else {
+        None
+    };
+    apply_with(|f| if pin { f.pin_resolved_with(app, resolved, |p| p.exists()) } else { f.unpin(app) })
 }
 
 fn apply_with(edit: impl FnOnce(&mut ownpins::PinFile) -> bool) -> Result<Changed, ownpins::ChangeError> {

@@ -158,7 +158,7 @@ mod tests {
     use rf_win::dock::Launch;
 
     fn app(key: &str, launch: Option<Launch>, icon: IconSource) -> DockApp {
-        DockApp { key: key.into(), name: "x".into(), pinned: true, launch, icon, windows: vec![], active: false }
+        DockApp { key: key.into(), name: "x".into(), pinned: true, launch, icon, program_icon: None, windows: vec![], active: false }
     }
 
     #[test]

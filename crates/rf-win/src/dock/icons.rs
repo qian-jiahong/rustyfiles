@@ -37,7 +37,10 @@ pub(super) fn raw_icon(src: &IconSource, px: u32) -> anyhow::Result<Bgra> {
             // a damaged or moved icon file: what the shell shows for the file itself
             None => shell(file)?,
         },
-        IconSource::Window(hwnd) => window_icon(*hwnd, px).ok_or_else(|| anyhow::anyhow!("window {hwnd:#x} has no icon"))?,
+        IconSource::Window(hwnd) => match window_icon(*hwnd, px) {
+            Some(image) => image,
+            None => anyhow::bail!("window {hwnd:#x} has no icon"),
+        },
     };
     Ok(got)
 }
@@ -48,17 +51,9 @@ pub(super) fn raw_icon(src: &IconSource, px: u32) -> anyhow::Result<Bgra> {
 pub fn icon_bgra_chain(srcs: &[IconSource], px: u32) -> anyhow::Result<Bgra> {
     let mut first_error = None;
     for src in srcs {
-        let t = std::time::Instant::now();
-        log::debug!("dock icon: asking {src:?} at {px} px on tid {}", unsafe { windows::Win32::System::Threading::GetCurrentThreadId() });
         match icon_bgra(src, px) {
-            Ok(b) => {
-                log::debug!("dock icon: {src:?} gave a picture in {:?}", t.elapsed());
-                return Ok(b);
-            }
-            Err(e) => {
-                log::debug!("dock icon: {src:?} failed in {:?}: {e:#}", t.elapsed());
-                first_error.get_or_insert(e);
-            }
+            Ok(b) => return Ok(b),
+            Err(e) => { first_error.get_or_insert(e); }
         }
     }
     Err(first_error.unwrap_or_else(|| anyhow::anyhow!("no icon source")))
@@ -412,6 +407,8 @@ mod tests {
         assert!(rb.data.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
         let dl = icon_bgra(&super::super::model::Place::Downloads.icon_source(), 56).unwrap();
         assert!(dl.data.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+        let tm = icon_bgra(&super::super::model::Place::TaskManager.icon_source(), 56).unwrap();
+        assert!(tm.data.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
     }
 
     #[test]

@@ -564,7 +564,7 @@ mod tests {
     fn a_pinned_app_keeps_one_identity_before_and_while_it_runs() {
         use rf_win::dock::{DockApp, IconSource, Launch};
         let launch = Launch::Exe { path: "C:/a/a.exe".into(), args: String::new() };
-        let mut app = DockApp { key: "c:/a/a.exe".into(), name: "A".into(), pinned: true, launch: Some(launch), icon: IconSource::File("C:/a/a.exe".into()), windows: vec![], active: false };
+        let mut app = DockApp { key: "c:/a/a.exe".into(), name: "A".into(), pinned: true, launch: Some(launch), icon: IconSource::File("C:/a/a.exe".into()), program_icon: None, windows: vec![], active: false };
         let idle = key_of(&app);
         // once it runs its group's key can be another one (a window that names itself): the identity is the pin's
         app.windows = vec![7];

@@ -548,11 +548,13 @@ pub fn start_menu_dirs() -> Vec<PathBuf> {
 /// A shortcut file of the Start menu and the name Windows shows for it when that is not its file name (a folder's `desktop.ini` can give
 /// its shortcuts other names, in the user's language: the file `Notepad.lnk` is shown as "Not Defteri").
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg(test)]
 pub struct Listed {
     pub path: PathBuf,
     pub shown: Option<String>,
 }
 
+#[cfg(test)]
 fn fold(s: &str) -> String {
     s.trim().to_lowercase()
 }
@@ -560,6 +562,7 @@ fn fold(s: &str) -> String {
 /// The shortcut that stands for the app named `name`: the file name without `.lnk`, or the name Windows shows for it, compared without
 /// regard to case; the last one of `files` that has that name (the user's own folder is listed after the all-users one and wins). `None`
 /// when there is none.
+#[cfg(test)]
 pub fn pick_shortcut(files: &[Listed], name: &str) -> Option<PathBuf> {
     let want = fold(name);
     if want.is_empty() {
@@ -575,6 +578,7 @@ pub fn pick_shortcut(files: &[Listed], name: &str) -> Option<PathBuf> {
 /// The `file=value` lines of the `[LocalizedFileNames]` section of a folder's `desktop.ini`: the shortcut's file name (as written) and
 /// the name it is shown as, either plain text or a resource reference (`@%SystemRoot%\system32\shell32.dll,-22042`) that `resolve` turns
 /// into text. Names `resolve` cannot give are left out.
+#[cfg(test)]
 pub fn localized_names(ini: &str, resolve: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
     let mut in_section = false;
     let mut out = Vec::new();
@@ -601,6 +605,7 @@ pub fn localized_names(ini: &str, resolve: impl Fn(&str) -> Option<String>) -> V
 
 /// A `desktop.ini` as text: Windows writes them in UTF-16 with a byte order mark, older ones in an ANSI code page (read as UTF-8, which is
 /// right for the section names and the plain ASCII file names the names are looked up by).
+#[cfg(test)]
 fn ini_text(bytes: &[u8]) -> String {
     if let [0xFF, 0xFE, rest @ ..] = bytes {
         let units: Vec<u16> = rest.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
@@ -610,6 +615,7 @@ fn ini_text(bytes: &[u8]) -> String {
 }
 
 /// A resource string reference (`@file,-id`) as text, by the shell's own loader. No COM, any thread.
+#[cfg(test)]
 fn resolve_resource(reference: &str) -> Option<String> {
     use windows::Win32::UI::Shell::SHLoadIndirectString;
     use windows::core::PCWSTR;
@@ -619,48 +625,17 @@ fn resolve_resource(reference: &str) -> Option<String> {
     Some(crate::wide::from_wide(&buf)).filter(|s| !s.is_empty())
 }
 
-fn collect_shortcuts(dir: &Path, depth: u32, out: &mut Vec<Listed>) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    let mut here: Vec<Listed> = Vec::new();
-    for e in rd.flatten() {
-        let p = e.path();
-        match e.file_type() {
-            Ok(t) if t.is_dir() && depth > 0 => collect_shortcuts(&p, depth - 1, out),
-            Ok(t) if t.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) => here.push(Listed { path: p, shown: None }),
-            _ => {}
-        }
+/// Whether an AppsFolder entry resolves to this shortcut by AppUserModelID or by its target and arguments.
+fn shortcut_matches_app(id: &str, target: Option<&Path>, args: Option<&str>, link: &super::pins::LinkFacts) -> bool {
+    if link.aumid.as_deref().is_some_and(|link_id| link_id.eq_ignore_ascii_case(id)) {
+        return true;
     }
-    // the names this folder's desktop.ini gives its shortcuts (read only when the folder has shortcuts)
-    if !here.is_empty()
-        && let Ok(bytes) = std::fs::read(dir.join("desktop.ini"))
-    {
-        let names = localized_names(&ini_text(&bytes), resolve_resource);
-        for l in &mut here {
-            let file = l.path.file_name().map(|n| n.to_string_lossy().to_lowercase());
-            l.shown = names.iter().find(|(f, _)| Some(f.to_lowercase()) == file).map(|(_, s)| s.clone());
-        }
+    let Some(target) = target else { return false };
+    if !crate::apps_direct::same_target(&link.target, target) {
+        return false;
     }
-    out.extend(here);
-}
-
-/// How long the list of the Start menu's shortcuts is kept: it changes only when something is installed.
-const SHORTCUTS_KEPT: Duration = Duration::from_secs(60);
-
-/// The shortcut files of the Start menu (nothing is opened or resolved), kept for a minute. Reads the disk: a worker thread.
-fn shortcut_files() -> Vec<Listed> {
-    static CACHE: Mutex<Option<(Instant, Vec<Listed>)>> = Mutex::new(None);
-    let mut c = CACHE.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some((at, v)) = c.as_ref()
-        && at.elapsed() < SHORTCUTS_KEPT
-    {
-        return v.clone();
-    }
-    let mut out = Vec::new();
-    for d in start_menu_dirs() {
-        collect_shortcuts(&d, 4, &mut out);
-    }
-    *c = Some((Instant::now(), out.clone()));
-    out
+    // AppsFolder omits System.Link.Arguments when the shortcut has no arguments.
+    link.args.trim().eq_ignore_ascii_case(args.unwrap_or_default().trim())
 }
 
 /// The Start-menu shortcut of an app, if it has one. A packaged app has none (it is started by its AppUserModelID, there is no file to
@@ -670,7 +645,42 @@ pub fn shortcut_of(app: &App) -> Option<PathBuf> {
     if looks_packaged(&app.id) {
         return None;
     }
-    pick_shortcut(&shortcut_files(), &app.name)
+    let app = app.clone();
+    crate::sta::call(Duration::from_secs(15), move || {
+        let parsing = app.parsing();
+        let target = super::startapps::target_of(&parsing);
+        let args = crate::apps_direct::arguments_of(&parsing);
+        if target.is_some() {
+            return crate::apps_direct::find_shortcut_in(&crate::apps_direct::start_menu_roots(), &app.name, &|path| {
+                let Some(link) = super::pins::read_link(path) else { return false };
+                shortcut_matches_app(&app.id, target.as_deref(), args.as_deref(), &link)
+            });
+        }
+        None
+    })
+    .flatten()
+}
+
+/// Resolves an AppsFolder identity to its Start-menu shortcut, or to the executable reported by AppsFolder when no shortcut matches.
+/// Blocks on shell and shortcut reads; call from a worker thread.
+pub fn pin_from_apps_folder(id: &str) -> Option<PinnedApp> {
+    let app = apps_folder_app(id)?;
+    let shortcut = shortcut_of(&app);
+    dock_pin_of(&app, shortcut.as_deref())
+}
+
+/// Finds one AppsFolder entry in a shared five-minute snapshot, so concurrent app lookups enumerate the shell only once.
+/// Blocks on the shell when the snapshot is missing or expired; call from a worker thread.
+fn apps_folder_app(id: &str) -> Option<crate::apps::App> {
+    static APPS: Mutex<Option<(Instant, Vec<crate::apps::App>)>> = Mutex::new(None);
+    const KEEP: Duration = Duration::from_secs(300);
+    let mut cached = APPS.lock().ok()?;
+    if let Some((at, apps)) = cached.as_ref() && at.elapsed() < KEEP {
+        return apps.iter().find(|app| app.id.eq_ignore_ascii_case(id)).cloned();
+    }
+    let apps = crate::sta::call(Duration::from_secs(15), || crate::apps::list())?.ok()?;
+    *cached = Some((Instant::now(), apps));
+    cached.as_ref()?.1.iter().find(|app| app.id.eq_ignore_ascii_case(id)).cloned()
 }
 
 /// A shortcut file for `app`, for a drag out of Start or "Create desktop shortcut": the Start menu's own shortcut for a classic app
@@ -778,6 +788,7 @@ fn as_dock_app(p: &PinnedApp) -> DockApp {
         pinned: false,
         launch: Some(p.launch.clone()),
         icon: p.icon.clone(),
+        program_icon: p.exe.as_deref().map(PathBuf::from),
         windows: Vec::new(),
         active: false,
     }
@@ -923,6 +934,21 @@ mod folder_tests {
 mod tests {
     use super::*;
     use crate::dock::model::IconSource;
+
+    #[test]
+    fn a_start_shortcut_with_no_arguments_matches_when_apps_folder_omits_the_empty_arguments_property() {
+        let target = Path::new(r"C:\Program Files\Vendor\app.exe");
+        let link = super::super::pins::LinkFacts { target: target.to_path_buf(), ..Default::default() };
+        assert!(shortcut_matches_app("vendor.apps.folder.id", Some(target), None, &link));
+    }
+
+    #[test]
+    fn an_apps_folder_id_difference_can_fall_back_to_matching_target_and_arguments() {
+        let target = Path::new(r"C:\Program Files\Vendor\app.exe");
+        let link = super::super::pins::LinkFacts { target: target.to_path_buf(), aumid: Some("vendor.shortcut.id".into()), args: "--profile main".into(), ..Default::default() };
+        assert!(shortcut_matches_app("vendor.apps.folder.id", Some(target), Some("--profile main"), &link));
+        assert!(!shortcut_matches_app("vendor.apps.folder.id", Some(target), Some("--profile other"), &link));
+    }
 
     #[test]
     fn a_packaged_apps_shortcut_is_named_after_the_app() {

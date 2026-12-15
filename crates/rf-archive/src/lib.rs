@@ -291,6 +291,11 @@ const SUFFIXES: &[(&str, Kind)] = &[
     (".tzst", Kind::TarZst),
     (".txz", Kind::TarXz),
     (".zip", Kind::Zip),
+    // zip files by another name, which the file list opens like folders: "Unsupported archive type" for a .jar (Discord, 2026-12-14)
+    (".jar", Kind::Zip),
+    (".apk", Kind::Zip),
+    (".nupkg", Kind::Zip),
+    (".vsix", Kind::Zip),
     (".rar", Kind::Rar),
     (".iso", Kind::Iso),
     (".7z", Kind::SevenZ),
@@ -308,7 +313,7 @@ const SUFFIXES: &[(&str, Kind)] = &[
 
 /// Extensions (without dot) that [`list`] / [`extract`] can read.
 pub fn formats() -> &'static [&'static str] {
-    &["zip", "7z", "rar", "iso", "tar", "tar.gz", "tgz", "tar.zst", "tzst", "tar.xz", "txz", "tar.bz2", "tbz2", "tbz", "gz", "xz", "zst", "bz2", "001", "cbz", "cbr", "cb7", "cbt"]
+    &["zip", "jar", "apk", "nupkg", "vsix", "7z", "rar", "iso", "tar", "tar.gz", "tgz", "tar.zst", "tzst", "tar.xz", "txz", "tar.bz2", "tbz2", "tbz", "gz", "xz", "zst", "bz2", "001", "cbz", "cbr", "cb7", "cbt"]
 }
 
 /// Whether `path` has an extension we can read.
@@ -3292,5 +3297,8 @@ mod tests {
     fn formats_listed() {
         assert!(formats().contains(&"7z") && formats().contains(&"tar.zst"));
         assert!(is_supported(Path::new("a.TAR.GZ")) && !is_supported(Path::new("a.docx")));
+        for zip in ["burp.jar", "app.APK", "pkg.1.0.nupkg", "ext.vsix"] {
+            assert_eq!(kind_of(Path::new(zip)), Some(Kind::Zip), "{zip}");
+        }
     }
 }

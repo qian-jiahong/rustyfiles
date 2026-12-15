@@ -2,20 +2,12 @@
 //! (`iconpick::level_sizes`), every one made by our own resampling (`resample`).
 //!
 //! THE SOURCES, best first for an item whose chain (`DockApp::icon_chain`) holds several:
-//! 1. a packaged app's own logo FILES: the package's manifest names the logo, the folder holds its sizes (`scale-` and `targetsize-`
-//!    variants, the unplated form); [`iconpick::choose_asset`] takes the smallest that has enough pixels. (The shell's route for a
-//!    package, `shell:AppsFolder\id`, scales whichever file it likes to the size asked and is the fallback.)
-//! 2. a program's or library's icon, FRAME by frame: the group directory lists the sizes, [`iconpick::choose_frame`] takes the
-//!    smallest that is big enough (the 256 px frame above 48 px), and that frame is decoded as it is. (The shell, asked for 69 px, gives
-//!    a frame it has already scaled.) A `.ico` file likewise. Used when more than 48 px are needed; up to 48 the shell's answer is a
-//!    frame as it is and stays what it was.
-//! 3. the shell, for places and for everything the above cannot read.
-//! 4. the icon a window has set itself, LAST: it is the 32 px `WM_GETICON` picture of a program that may have a big one in its file.
-//!    It LEADS when it is not the program's picture and the app has one window: Windows' taskbar draws the window's icon, and some
-//!    programs host a whole other app in a window of their runtime (a WeChat mini program's own logo is set on the WeChat web engine's
-//!    window; its file's icon is the generic engine one the dock used to draw). A group of several windows is pictured after the app,
-//!    as the taskbar's group button is. The two are compared at a small size: equal pictures keep the program's frames above, which
-//!    have more pixels than a window's 32 px icon.
+//! 1. a confirmed packaged app's manifest logo files, using the best scale/target-size asset available;
+//! 2. a shortcut's own readable icon file or resource;
+//! 3. a single running window's own icon when it differs from the program icon; multiple-window groups keep the program icon first;
+//! 4. the executable's embedded icon frames, including the executable actually running when a shortcut target has gone stale;
+//! 5. explicit Shell lookups, after direct app sources have failed. Missing files and unreadable resources are skipped rather than
+//!    being accepted through a Shell-generated generic icon.
 //!
 //! Blocking (the disk, the shell): a worker thread only.
 
@@ -33,7 +25,7 @@ use super::iconpick::{self, AssetVariant, FrameInfo};
 use super::model::IconSource;
 use crate::thumbs::Bgra;
 
-/// Up to this many device px the shell's answer for a program is used as it always was (its frames are 16, 24, 32, 48 px).
+/// The largest standard icon size requested from Shell before asking it for its 256 px source.
 const SHELL_OK_PX: u32 = 48;
 
 /// What a picture came from; the dock does not care, the probe counts them.
@@ -45,10 +37,8 @@ pub enum Used {
     ProgramFrame,
     /// An `.ico` file.
     IconFile,
-    /// The shell's own answer (a place, a package it was left to, a program up to 48 px).
+    /// An explicit Shell lookup, used after direct app icon sources fail.
     Shell,
-    /// `PrivateExtractIconsW` (a shortcut's icon location, up to 48 px).
-    ResourceApi,
     /// What a running window has set itself.
     WindowIcon,
 }
@@ -64,41 +54,91 @@ pub struct Loaded {
     pub source: usize,
 }
 
-/// The order a chain is tried in: a package's logo first, then the item's own icon in the order given, the windows' icons last.
+/// Gives package and shortcut assets priority, followed by program files, window icons, and Shell fallbacks. Firefox site windows
+/// try their own icon before the host browser's package and executable.
 pub fn rank(srcs: &[IconSource]) -> Vec<usize> {
+    let window_count = srcs.iter().filter(|source| matches!(source, IconSource::Window(_))).count();
+    // Firefox taskbar tabs expose a per-site id, but the package asset and executable still identify Firefox. Keep their own window
+    // icon ahead of those host icons (Gmail's tab otherwise took Firefox's logo).
+    let firefox_site = firefox_site_sources(srcs);
     let class = |s: &IconSource| match s {
+        IconSource::Window(_) if firefox_site => 2,
+        IconSource::File(path) if firefox_site && is_firefox_executable(path) => 3,
+        IconSource::Packaged(_) if firefox_site => 5,
         IconSource::Packaged(_) => 0,
-        IconSource::Window(_) => 2,
-        _ => 1,
+        IconSource::Resource { .. } => 1,
+        IconSource::File(path) if is_picture_file(path) => 1,
+        IconSource::File(path) if is_program(path) => 2,
+        IconSource::Window(_) if window_count == 1 => 3,
+        IconSource::Window(_) => 4,
+        IconSource::File(_) | IconSource::Shell(_) => 5,
     };
     let mut order: Vec<usize> = (0..srcs.len()).collect();
     order.sort_by_key(|&i| class(&srcs[i]));
     order
 }
 
+fn firefox_site_sources(srcs: &[IconSource]) -> bool {
+    let is_site_id = |id: &str| {
+        id.to_ascii_lowercase().contains(":taskbartab")
+            || (id.split('-').map(str::len).collect::<Vec<_>>() == [8, 4, 4, 4, 12]
+                && id.bytes().all(|byte| byte == b'-' || byte.is_ascii_hexdigit()))
+    };
+    let apps_folder_ids = srcs.iter().filter_map(|source| match source {
+        IconSource::Packaged(id) => Some(id.as_str()),
+        IconSource::Shell(name) => name.strip_prefix("shell:AppsFolder\\"),
+        _ => None,
+    });
+    let taskbar_tab = srcs.iter().any(|source| match source {
+        IconSource::Packaged(id) => id.to_ascii_lowercase().contains(":taskbartab"),
+        IconSource::Shell(name) => name.to_ascii_lowercase().contains(":taskbartab"),
+        _ => false,
+    });
+    taskbar_tab
+        || (srcs.iter().any(|source| matches!(source, IconSource::File(path) if is_firefox_executable(path)))
+            && apps_folder_ids.into_iter().any(is_site_id))
+}
+
+fn is_firefox_executable(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("firefox.exe"))
+}
+
 /// The size two pictures are compared at: the sizes a window sets its icon in, without the detail that differs only because one tool
 /// rendered the logo and another did not.
 const COMPARE_PX: u32 = 32;
 
-/// Loads the icon of the first source of `srcs` (in [`rank`] order, but with a window's own icon first when it is not the program's
-/// picture) that gives a picture, for the biggest of `sizes` (ascending), and returns one picture per size.
+/// Loads the first readable source in priority order for the biggest of `sizes` (ascending), then returns one picture per size.
 pub fn load_levels(srcs: &[IconSource], sizes: &[u32]) -> anyhow::Result<Loaded> {
     load_levels_with(srcs, sizes, fetch)
+}
+
+/// Loads sources in the supplied order. The Start menu uses this for a shortcut, its program, then its AppsFolder fallbacks: the
+/// dock's general ranking would move a later package icon ahead of the shortcut the user sees in Start.
+pub fn load_levels_in_order(srcs: &[IconSource], sizes: &[u32]) -> anyhow::Result<Loaded> {
+    load_levels_with_order(srcs, sizes, 0..srcs.len(), fetch)
 }
 
 /// [`load_levels`] with the reading of one source given (a test passes its own, so the order the sources are tried in is checked
 /// without a window, a disk or the shell).
 fn load_levels_with(srcs: &[IconSource], sizes: &[u32], get: impl Fn(&IconSource, u32) -> anyhow::Result<(Bgra, Used)>) -> anyhow::Result<Loaded> {
+    load_levels_with_order(srcs, sizes, order(srcs), get)
+}
+
+fn load_levels_with_order(
+    srcs: &[IconSource],
+    sizes: &[u32],
+    indices: impl IntoIterator<Item = usize>,
+    get: impl Fn(&IconSource, u32) -> anyhow::Result<(Bgra, Used)>,
+) -> anyhow::Result<Loaded> {
     let need = sizes.iter().copied().max().ok_or_else(|| anyhow::anyhow!("no size asked for"))?;
     let mut first_error = None;
-    for i in order(srcs) {
+    for i in indices {
         match get(&srcs[i], need) {
             Ok((raw, used)) => {
                 let native_px = raw.width.max(raw.height);
                 return Ok(Loaded { levels: super::resample::levels(&raw, sizes), used, native_px, source: i });
             }
             Err(e) => {
-                log::debug!("dock icon: {:?} failed: {e:#}", srcs[i]);
                 first_error.get_or_insert(e);
             }
         }
@@ -106,32 +146,32 @@ fn load_levels_with(srcs: &[IconSource], sizes: &[u32], get: impl Fn(&IconSource
     Err(first_error.unwrap_or_else(|| anyhow::anyhow!("no icon source")))
 }
 
-/// [`rank`], but with the first window whose icon is its own moved to the front: Windows' taskbar draws the window's icon, so a mini
-/// program hosted in a web engine's window shows the mini program's logo, not the engine's. Public so the probe counts the order the
-/// dock loads in.
+/// [`rank`], promoting one distinct app window ahead of its executable while keeping package and shortcut assets first.
 pub fn order(srcs: &[IconSource]) -> Vec<usize> {
     let mut order = rank(srcs);
     if let Some(own) = own_window_icon(srcs) {
         if let Some(at) = order.iter().position(|&i| i == own) {
             order.remove(at);
-            order.insert(0, own);
+            let app_sources = order.iter().take_while(|&&i| match &srcs[i] {
+                IconSource::Packaged(_) | IconSource::Resource { .. } => true,
+                IconSource::File(path) => is_picture_file(path),
+                _ => false,
+            }).count();
+            order.insert(app_sources, own);
         }
     }
     order
 }
 
-/// The window in `srcs` whose icon is not the app's program picture, when the chain starts with the program itself and the app has
-/// one window. A group of several windows is pictured after the app, as the taskbar's group button is: the window in front must not
+/// The window in `srcs` whose icon is not the app's program picture when the app has one window. A group of several windows is
+/// pictured after the app, as the taskbar's group button is: the window in front must not
 /// stand for the rest (QQ's mini programs and its mini-program center would each lend their icon to QQ's button as they took the
 /// focus), while a lone window can be another app in a runtime's window (a WeChat mini program). A pin's chosen picture (issue 785)
 /// and a package's logo keep their place, and a web app's own icon resource is what its window sets too.
 fn own_window_icon(srcs: &[IconSource]) -> Option<usize> {
     let windows: Vec<usize> = srcs.iter().enumerate().filter_map(|(i, s)| matches!(s, IconSource::Window(_)).then_some(i)).collect();
     let [window] = windows.as_slice() else { return None };
-    let program = match srcs.first() {
-        Some(IconSource::File(p)) if is_program(p) => p,
-        _ => return None,
-    };
+    let program = srcs.iter().find_map(|src| match src { IconSource::File(p) if is_program(p) => Some(p), _ => None })?;
     let h = match &srcs[*window] {
         IconSource::Window(h) => *h,
         _ => return None,
@@ -186,7 +226,7 @@ fn same_picture(a: &Bgra, b: &Bgra) -> bool {
 }
 
 /// Whether a path names a program or a library whose icon is its own (not a picture chosen for a shortcut).
-fn is_program(p: &Path) -> bool {
+pub(super) fn is_program(p: &Path) -> bool {
     matches!(ext_of(p).as_str(), "exe" | "dll" | "scr" | "cpl" | "ocx" | "mui")
 }
 
@@ -206,32 +246,31 @@ fn shell_ask(need: u32) -> u32 {
 pub fn fetch(src: &IconSource, need: u32) -> anyhow::Result<(Bgra, Used)> {
     let shell = |used: Used| super::icons::raw_icon(src, shell_ask(need)).map(|b| (b, used));
     match src {
-        IconSource::Packaged(id) => match package_logo(id, need) {
-            Some(logo) => Ok((logo.bgra, Used::PackageAsset)),
-            None => shell(Used::Shell),
-        },
-        IconSource::File(p) if need > SHELL_OK_PX => match from_file(p, 0, need) {
-            Some(r) => Ok(r),
-            None => shell(Used::Shell),
-        },
-        IconSource::Resource { file, index } if need > SHELL_OK_PX => match from_file(file, *index, need) {
-            Some(r) => Ok(r),
-            None => shell(Used::Shell),
-        },
-        IconSource::Resource { .. } => shell(Used::ResourceApi),
-        IconSource::Window(_) => shell(Used::WindowIcon),
-        IconSource::File(_) | IconSource::Shell(_) => shell(Used::Shell),
+        IconSource::Packaged(id) => package_logo(id, need).map(|logo| (logo.bgra, Used::PackageAsset)).ok_or_else(|| anyhow::anyhow!("package {id:?} has no readable icon asset")),
+        IconSource::File(path) if is_picture_file(path) => ico_file(path).map(|image| (image, Used::IconFile)).ok_or_else(|| anyhow::anyhow!("picture icon {path:?} could not be decoded")),
+        IconSource::File(path) if is_program(path) => from_file(path, 0, need).ok_or_else(|| anyhow::anyhow!("program {path:?} has no readable icon resource")),
+        IconSource::File(path) if !path.exists() => Err(anyhow::anyhow!("icon file {path:?} does not exist")),
+        IconSource::File(_) => shell(Used::Shell),
+        IconSource::Resource { file, index } => {
+            let direct = if is_picture_file(file) { ico_file(file).map(|image| (image, Used::IconFile)) } else { from_file(file, *index, need) };
+            direct.ok_or_else(|| anyhow::anyhow!("icon resource {file:?} index {index} could not be read"))
+        }
+        IconSource::Window(hwnd) => super::icons::raw_icon(src, need).map(|image| (image, Used::WindowIcon)).map_err(|error| anyhow::anyhow!("window {hwnd:#x} icon could not be read: {error:#}")),
+        IconSource::Shell(name) if !name.to_ascii_lowercase().starts_with("shell:") && !Path::new(name).exists() => Err(anyhow::anyhow!("Shell icon target {name:?} does not exist")),
+        IconSource::Shell(_) => shell(Used::Shell),
     }
 }
 
 /// What [`fetch`] would use for `src` and how many px of the picture's own detail it has, asked WITHOUT the shell: `None` when only the
-/// shell could answer (a place, a program up to 48 px, a package whose files cannot be read). The probe counts with it, because the
+/// shell could answer (a place or a package whose files cannot be read). The probe counts with it, because the
 /// shell route needs the shell thread's window and is not worth starting to count. The size is the picture's own side.
 pub fn fetch_without_shell(src: &IconSource, need: u32) -> Option<(Used, u32)> {
     match src {
         IconSource::Packaged(id) => package_logo(id, need).map(|l| (Used::PackageAsset, l.bgra.width)),
-        IconSource::File(p) if need > SHELL_OK_PX => from_file(p, 0, need).map(|(b, u)| (u, b.width.max(b.height))),
-        IconSource::Resource { file, index } if need > SHELL_OK_PX => from_file(file, *index, need).map(|(b, u)| (u, b.width.max(b.height))),
+        IconSource::File(p) if is_picture_file(p) => ico_file(p).map(|b| (Used::IconFile, b.width.max(b.height))),
+        IconSource::File(p) if is_program(p) => from_file(p, 0, need).map(|(b, u)| (u, b.width.max(b.height))),
+        IconSource::Resource { file, .. } if is_picture_file(file) => ico_file(file).map(|b| (Used::IconFile, b.width.max(b.height))),
+        IconSource::Resource { file, index } => from_file(file, *index, need).map(|(b, u)| (u, b.width.max(b.height))),
         IconSource::Window(_) => super::icons::raw_icon(src, need).ok().map(|b| (Used::WindowIcon, b.width.max(b.height))),
         _ => None,
     }
@@ -593,12 +632,57 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_chain_is_tried_with_the_package_first_and_the_windows_last() {
+    fn the_chain_tries_package_and_shortcut_sources_before_windows_and_shell() {
         let srcs = [IconSource::File("a.exe".into()), IconSource::Window(1), IconSource::Window(2), IconSource::Packaged("p_x!a".into()), IconSource::Shell("s".into())];
-        assert_eq!(rank(&srcs), vec![3, 0, 4, 1, 2], "stable inside each class");
+        assert_eq!(rank(&srcs), vec![3, 0, 1, 2, 4], "stable inside each class");
         assert_eq!(rank(&[]), Vec::<usize>::new());
         // an item with only its own icon keeps it
         assert_eq!(rank(&[IconSource::File("a.exe".into())]), vec![0]);
+    }
+
+    #[test]
+    fn a_firefox_site_tries_its_window_icon_before_the_browser_package_and_executable() {
+        let id = "Mozilla.Firefox_n80bbvh6b1yt2!App:taskbartab-123e4567-e89b-12d3-a456-426614174000";
+        let srcs = [
+            IconSource::Packaged(id.into()),
+            IconSource::Window(7),
+            IconSource::File(r"C:\Program Files\Mozilla Firefox\firefox.exe".into()),
+            IconSource::Shell(format!("shell:AppsFolder\\{id}")),
+            IconSource::Shell(r"C:\Program Files\Mozilla Firefox\firefox.exe".into()),
+        ];
+        assert_eq!(rank(&srcs), vec![1, 2, 0, 3, 4]);
+    }
+
+    #[test]
+    fn a_firefox_uuid_site_tries_its_window_icon_before_the_browser_executable() {
+        let id = "123e4567-e89b-12d3-a456-426614174000";
+        let srcs = [
+            IconSource::File(r"C:\Program Files\Mozilla Firefox\firefox.exe".into()),
+            IconSource::Window(7),
+            IconSource::Shell(format!("shell:AppsFolder\\{id}")),
+        ];
+        assert_eq!(rank(&srcs), vec![1, 0, 2]);
+    }
+
+    #[test]
+    fn explicit_start_menu_order_keeps_a_shortcut_ahead_of_a_later_package_fallback() {
+        use std::cell::RefCell;
+
+        let srcs = [
+            IconSource::Resource { file: r"C:\StartMenu\App.ico".into(), index: 0 },
+            IconSource::File(r"C:\apps\app.exe".into()),
+            IconSource::Packaged("vendor.apps.id".into()),
+        ];
+        let tried = RefCell::new(Vec::new());
+        let loaded = load_levels_with_order(&srcs, &[32], 0..srcs.len(), |src, _| {
+            tried.borrow_mut().push(src.clone());
+            Ok((Bgra { width: 1, height: 1, data: vec![0, 0, 255, 255] }, Used::IconFile))
+        })
+        .unwrap();
+
+        assert_eq!(loaded.source, 0, "the shortcut's explicit icon wins");
+        assert_eq!(tried.borrow().as_slice(), &srcs[..1]);
+        assert_eq!(rank(&srcs), vec![2, 0, 1], "the dock ranking still puts package assets first");
     }
 
     fn group_bytes(entries: &[(u8, u8, u16, u16)]) -> Vec<u8> {
@@ -797,10 +881,10 @@ mod tests {
     }
 
     #[test]
-    fn up_to_48_px_a_program_keeps_the_shells_answer() {
+    fn a_programs_embedded_icon_is_read_at_small_sizes_too() {
         let src = IconSource::File(r"C:\Windows\explorer.exe".into());
         let got = load_levels(&[src], &[44]).unwrap();
-        assert_eq!(got.used, Used::Shell);
+        assert_eq!(got.used, Used::ProgramFrame);
         assert_eq!((got.levels[0].width, got.levels[0].height), (44, 44));
     }
 

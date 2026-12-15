@@ -259,7 +259,7 @@ fn damaged_files_give_an_empty_list_and_never_panic() {
 
 #[test]
 fn the_dock_s_identities_make_keys() {
-    let app = |key: &str, launch: Option<Launch>| DockApp { key: key.into(), name: String::new(), pinned: false, launch, icon: IconSource::Window(0), windows: vec![], active: false };
+    let app = |key: &str, launch: Option<Launch>| DockApp { key: key.into(), name: String::new(), pinned: false, launch, icon: IconSource::Window(0), program_icon: None, windows: vec![], active: false };
     assert_eq!(AppKey::from_dock_app(&app("vendor.app", None)), AppKey::from_aumid("vendor.app"));
     assert_eq!(AppKey::from_dock_app(&app(r"c:\apps\a.exe", None)), AppKey::from_exe(r"c:\apps\a.exe"));
     assert!(AppKey::from_dock_app(&app("pid:42", None)).is_empty());
@@ -420,7 +420,7 @@ fn a_file_caught_in_the_middle_of_a_rewrite_is_read_once_more() {
 
 #[test]
 fn the_dock_s_lower_case_key_gives_way_to_the_launch_path_with_the_program_s_own_spelling() {
-    let app = |key: &str, launch: Option<Launch>| DockApp { key: key.into(), name: String::new(), pinned: false, launch, icon: IconSource::Window(0), windows: vec![], active: false };
+    let app = |key: &str, launch: Option<Launch>| DockApp { key: key.into(), name: String::new(), pinned: false, launch, icon: IconSource::Window(0), program_icon: None, windows: vec![], active: false };
     let real = "C:\\Users\\\u{130}brahim\\AppData\\Local\\Programs\\app\\app.exe";
     let key = real.to_lowercase();
     assert_ne!(key, real.to_ascii_lowercase(), "the lower-cased spelling is not the one the hash was made of");

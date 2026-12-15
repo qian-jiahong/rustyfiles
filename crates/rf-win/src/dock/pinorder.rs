@@ -86,7 +86,7 @@ mod tests {
 
     fn app(name: &str, pinned: bool) -> DockApp {
         let exe = format!(r"C:\apps\{}.exe", name.to_lowercase());
-        DockApp { key: exe.to_lowercase(), name: name.into(), pinned, launch: Some(Launch::Exe { path: PathBuf::from(&exe), args: String::new() }), icon: IconSource::File(PathBuf::from(exe)), windows: vec![], active: false }
+        DockApp { key: exe.to_lowercase(), name: name.into(), pinned, launch: Some(Launch::Exe { path: PathBuf::from(&exe), args: String::new() }), icon: IconSource::File(PathBuf::from(exe)), program_icon: None, windows: vec![], active: false }
     }
 
     fn file(names: &[&str]) -> PinFile {

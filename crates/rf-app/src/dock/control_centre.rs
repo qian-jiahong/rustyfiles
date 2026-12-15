@@ -2005,6 +2005,17 @@ impl CcView {
                 }
             }
         }
+        // a scan by hand: the list is scanned when it opens and Windows scans now and then, but a network just switched on (a phone's
+        // hotspot) showed only after closing and opening the list again (Discord, 2026-12-14)
+        if w.power == RadioPower::On && w.listing != Listing::Denied {
+            let click: RowClick = Rc::new(|this, _, cx| {
+                if let Some(live) = &this.live {
+                    live.wifi.scan();
+                }
+                cx.notify();
+            });
+            rows.push(self.detail_row(("cc-wifi-rescan", 0), Some(L::RotateCw), t!("Ağları yeniden ara").to_string(), None, None, look, Some(click), cx));
+        }
         rows.push(self.detail_link("cc-wifi-settings", t!("Wi-Fi ayarları"), "ms-settings:network-wifi", look, cx));
         (self.detail_head(cc_model::wifi_title(&w), Some((RadioKind::WiFi, w.power)), look, cx), rows)
     }
@@ -2302,7 +2313,13 @@ impl Render for CcView {
         let (pal, _) = super::host::frame_palette(&self.island, window);
         let dark = pal.mix < 0.5;
         // the app's own palette for the tone: its accent (lifted on dark, as everywhere in the app) and the text colour that goes on it
-        let theme = if dark { ThemePalette::dark() } else { ThemePalette::light() };
+        let theme = if super::look::follows_app_theme() {
+            super::look::app_theme(dark)
+        } else if dark {
+            ThemePalette::dark()
+        } else {
+            ThemePalette::light()
+        };
         let look = Look { pal, theme, accent: theme.accent, on_accent: theme.accent_text };
         let words = Words::current();
         // The island's glass is growing into this panel (the setting "Paneller adalardan büyüyerek açılsın"): the motion decides what is

@@ -32,6 +32,14 @@ fn ends_with_archive_suffix(n: &str) -> bool {
     ARCHIVE_SUFFIXES.iter().any(|s| n.ends_with(s)) || rf_archive::is_numbered_tar_name(n)
 }
 
+/// An archive that is also a program, which a double click starts with its own program as in Explorer (a .jar with Java, a
+/// .vsix with Visual Studio's installer) instead of opening it like a folder: Burp Suite's .jar "did not open" (Discord,
+/// 2026-12-14). Open as archive still lists it.
+pub fn runs_as_program(p: &Path) -> bool {
+    let n = lower_name(p);
+    n.ends_with(".jar") || n.ends_with(".vsix")
+}
+
 /// [`is_browsable`] from the name alone, for the UI thread: it never opens the file. A bare `name.001` (a split set whose format only
 /// the first bytes tell) counts as not browsable here; `name.7z.001` is told by its name.
 pub fn is_browsable_by_name(p: &Path) -> bool {
@@ -467,6 +475,24 @@ pub(crate) fn temp_root() -> PathBuf {
     std::env::temp_dir().join("rustyfiles-arsiv")
 }
 
+/// The copies the last drag out of an archive was made of, each with the member it was extracted from. A drop only sees the
+/// copies in TEMP; let go in the archive's folder they came from they were added to it again as "x (2)".
+static DRAGGED: Mutex<Vec<(PathBuf, PathBuf)>> = Mutex::new(Vec::new());
+
+/// Remembers that `copies` were extracted from `members` (in order) for a drag out of an archive.
+pub(crate) fn note_dragged(members: &[PathBuf], copies: &[PathBuf]) {
+    if let Ok(mut d) = DRAGGED.lock() {
+        *d = copies.iter().cloned().zip(members.iter().cloned()).collect();
+    }
+}
+
+/// The archive members a drop's `sources` were extracted from, when every one of them is a copy made for the last drag out of an
+/// archive; None for anything else.
+pub(crate) fn dragged_members(sources: &[PathBuf]) -> Option<Vec<PathBuf>> {
+    let d = DRAGGED.lock().ok()?;
+    sources.iter().map(|s| d.iter().find(|(copy, _)| copy == s).map(|(_, m)| m.clone())).collect()
+}
+
 /// Extracts the given items (paths inside archives) into a new temp folder per archive and
 /// returns where each one landed, in order. Only the selected members are decoded; paths that
 /// exist on disk pass through unchanged.
@@ -633,7 +659,7 @@ pub fn copy_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>) {
             return Ok(true);
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        rf_win::sta::run(move |owner| {
+        rf_win::sta::run_clipboard(move |owner| {
             let _ = tx.send(rf_win::clipboard::set_files(owner, &real, rf_win::fileops::Transfer::Copy));
         });
         rx.recv().map_err(|_| anyhow::anyhow!("pano"))??;
@@ -745,6 +771,16 @@ fn names(paths: &[PathBuf]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_jar_or_vsix_starts_its_program_and_other_zips_open_as_folders() {
+        assert!(runs_as_program(Path::new(r"C:\Burp\burpsuite_desktop_v2026.11.2.JAR")));
+        assert!(runs_as_program(Path::new("ext.vsix")));
+        for p in ["a.zip", "app.apk", "pkg.nupkg", "a.jar.zip"] {
+            assert!(!runs_as_program(Path::new(p)), "{p}");
+            assert!(is_browsable(Path::new(p)), "{p}");
+        }
+    }
 
     #[test]
     fn a_split_archives_parts_are_known_by_name() {
@@ -861,6 +897,22 @@ mod tests {
         assert_eq!(split_inside(&zip), None);
         assert_eq!(split_inside(&zip.join("a.txt")), Some((zip.clone(), PathBuf::from("a.txt"))));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_drag_out_of_an_archive_dropped_back_where_it_came_from_is_known_by_its_members() {
+        let zip = PathBuf::from(r"C:\a\paket.zip");
+        let members = vec![zip.join("doc.txt"), zip.join("sub").join("pic.png")];
+        let copies = vec![PathBuf::from(r"C:\t\paket-1\doc.txt"), PathBuf::from(r"C:\t\paket-1\sub\pic.png")];
+        note_dragged(&members, &copies);
+        assert_eq!(dragged_members(&copies), Some(members.clone()));
+        assert_eq!(dragged_members(&copies[..1]), Some(members[..1].to_vec()));
+        // the copy dropped back into the archive's folder it came from is a drop into its own folder; into another folder it is not
+        let doc = dragged_members(&copies[..1]).unwrap();
+        assert!(rf_win::dnd::is_invalid_drop(&doc, &zip));
+        assert!(!rf_win::dnd::is_invalid_drop(&doc, &zip.join("sub")));
+        // a drop that has anything else in it is a plain drop
+        assert_eq!(dragged_members(&[copies[0].clone(), PathBuf::from(r"C:\other.txt")]), None);
     }
 
     #[test]
