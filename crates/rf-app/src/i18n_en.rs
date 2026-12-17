@@ -717,6 +717,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Kutudaki tüm öğeler kalıcı olarak silinecek. Bu geri alınamaz.", "Everything in the bin will be deleted permanently. This cannot be undone."),
     ("Boşalt", "Empty"),
     ("geri alınamayacak şekilde silinecek.", "will be deleted and can't be recovered."),
+    ("An item named like a Windows device (such as \"nul\") cannot go to the Recycle Bin.", "An item named like a Windows device (such as \"nul\") cannot go to the Recycle Bin."),
     ("Geri dönüşüm kutusuna taşınsın mı?", "Move to the Recycle Bin?"),
     ("geri dönüşüm kutusuna taşınacak.", "will be moved to the Recycle Bin."),
     ("Sil", "Delete"),
@@ -1215,6 +1216,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Arama kutusunda yazılanlar bu klasörü süzer, Enter alt klasörlerde de arar.", "In the search box the letters filter this folder, and Enter searches its subfolders too."),
     ("Boş alana çift tıklayınca üst klasöre çık", "Double-click empty space to go up a folder"),
     ("Satırın boş yerinden seçim kutusu başlat", "Start a selection box from a row's empty space"),
+    ("Ayrıntılar görünümünde yalnızca ad ve simgeyle seç", "Select only by name or icon in Details view"),
+    ("Satırın geri kalanı boş alan gibi davranır. Seçim kutusu yalnızca ada veya simgeye değdiğinde öğeyi seçer.", "The rest of the row acts as empty space. A selection box must touch the name or icon to select the item."),
     ("Ayrıntılar ve Sütunlar görünümünde. Kapalıyken öğe, satırının neresinden tutulursa tutulsun sürüklenir.", "In the Details and Columns views. Off: an item is dragged from anywhere on its row."),
     ("Yukarı çıkınca önceki klasörü seç", "Select the previous folder when going up"),
     ("Boyut biçimi", "Size format"),
@@ -1846,6 +1849,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Bulanıklık", "Frost"),
     ("Ton", "Tint"),
     ("Kenar kırılması", "Edge refraction"),
+    ("Ekranı kaplayan pencerelerde kenar kırılmasını kapat", "Turn off edge refraction in maximized windows"),
     ("Renk doygunluğu", "Colour saturation"),
     ("Yüzey örtüsü", "Surface wash"),
     ("Camın arkasındaki görüntünün ne kadar bulanık olacağı. En solda cam berraktır.", "How blurred the picture behind the glass is. At the far left the glass is clear."),
@@ -3335,10 +3339,8 @@ pub const EN: &[(&str, &str)] = &[
     // Hide system tray icon (issue 2504): English in both places (Turkish left for the maintainer)
     ("Hide system tray icon", "Hide system tray icon"),
     ("Keep running in the background without showing an icon in the notification area", "Keep running in the background without showing an icon in the notification area"),
-    // The snip's toolbar tooltips (the redesign of the screen snip)
-    ("Sürükleyerek bir bölge seç", "Drag to choose a region"),
-    ("Bir pencere seç", "Choose a window"),
-    ("Tüm ekranı al", "Capture the whole screen"),
-    ("Esc ile vazgeç", "Press Esc to cancel"),
+    // Add-on cards: a check and a settings button of their own
+    ("Güncel", "Up to date"),
+    ("HyperTask ayarları", "HyperTask settings"),
 ];
 
