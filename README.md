@@ -4,6 +4,9 @@
   <a href="README.zh-TW.md">繁體中文</a> ·
   <a href="README.ja.md">日本語</a> ·
   <a href="README.de.md">Deutsch</a> ·
+  <a href="README.hi.md">हिंदी</a> ·
+  <a href="README.ml.md">മലയാളം</a> ·
+  <a href="README.gu.md">ગુજરાતી</a> ·
   <a href="README.es.md">Español</a> ·
   <a href="README.fr.md">Français</a> ·
   <a href="README.pt-BR.md">Português (Brasil)</a> ·
@@ -390,9 +393,9 @@ Install, checked against its SHA-256 first, and removable at any time.
 Settings › Add-ons has two more, installed the same way and made by us (MIT): **HyperTask**, a task
 manager whose window never hangs ([source](https://github.com/gelenmedya/hypertask)), which the Dock can
 open instead of Windows' Task Manager, and **inalterm**, a GPU terminal for Windows (experimental,
-[source](https://github.com/gelenmedya/inalterm)). Only on main so far, in the next release: the page
-is a store of cards, each marked rustyfiles or Community, with a Themes part that installs a colour
-theme and applies it.
+[source](https://github.com/gelenmedya/inalterm)). The page is a store: a list
+whose rows open for details, each add-on marked rustyfiles or Community, with a Themes part that
+installs a colour theme and applies it.
 
 ## Experimental on Windows: HyperGlass, the Dock and the desktop
 
@@ -427,7 +430,7 @@ back if something goes wrong, and uninstalling puts everything back.
   <kbd>Win</kbd>+<kbd>Space</kbd> work, Windows Settings opens, and a screen snip is taken with
   <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>, the control centre's button or `rustyfiles --snip`; its
   notice can copy the text of the picture, read by Windows' own OCR.
-- **HyperMouse** (on main so far, off by default): the pointer's motion blurs, and the pointer grows
+- **HyperMouse** (off by default): the pointer's motion blurs, and the pointer grows
   when you shake the mouse.
 - **Brightness for every monitor.** Windows has a slider only for a laptop's own screen; the Dock's
   control centre has one for each monitor. External monitors are set over DDC/CI, which almost every

@@ -467,7 +467,9 @@ impl LookWindow {
     pub(crate) fn set_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.path = path;
         self.other = None;
-        self.reload_viewer(true, window, cx);
+        // Another picture in the same window keeps the window as it is: stepping through a folder resized (and re-centred) it on every
+        // file, so the full screen the user had shrank to the size of the next picture.
+        self.reload_viewer(false, window, cx);
     }
 
     /// Shows two files side by side; the next `set_path` goes back to one.
@@ -554,10 +556,14 @@ impl LookWindow {
 
     fn drag_out(&self) {
         let items = vec![self.path.clone()];
-        let ui_thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
-        unsafe {
+        #[cfg(windows)]
+        let ui_thread = unsafe {
+            let tid = windows::Win32::System::Threading::GetCurrentThreadId();
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
-        }
+            tid
+        };
+        #[cfg(not(windows))]
+        let ui_thread = 0u32;
         rf_win::sta::run_drag(move |owner| {
             if let Err(e) = rf_win::dnd::drag_out(owner, ui_thread, &items) {
                 log::warn!("look drag: {e:#}");
@@ -976,4 +982,26 @@ mod tests {
         // klasörde başka bir dosya değişti
         assert!(!should_reload(true, true, true, false));
     }
+}
+
+/// `gpui_kit::open_window` the way it was before kit 1.0, for the windows the program needs at once (the window exists when this
+/// returns). Kit 1.0 opens windows through a task that resolves a tick later; callers that use the handle in the same breath (they
+/// set the window up, or return it) are not written for that yet. They go through `App::open_window_sync`, which rf-gpui makes public.
+pub(crate) fn open_root_window_now<V: gpui_kit::Render>(
+    options: gpui_kit::WindowOptions,
+    cx: &mut gpui_kit::App,
+    build: impl FnOnce(&mut gpui_kit::Window, &mut gpui_kit::App) -> gpui_kit::Entity<V> + 'static,
+) -> anyhow::Result<(gpui_kit::AnyWindowHandle, gpui_kit::Entity<V>)> {
+    use gpui_kit::AppContext as _;
+    let built = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let window = cx.open_window_sync(options, {
+        let built = built.clone();
+        move |window, cx| {
+            let view = build(window, cx);
+            *built.borrow_mut() = Some(view.clone());
+            cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
+        }
+    })?;
+    let view = built.borrow_mut().take().expect("open_window ran its build closure");
+    Ok((window.into(), view))
 }

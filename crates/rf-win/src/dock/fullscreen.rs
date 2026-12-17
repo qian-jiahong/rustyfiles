@@ -84,8 +84,9 @@ pub struct Foreground {
 /// of every screenshot. Matched by the program's file name (the overlay's class, `XamlWindow`, is any WinUI 3 app's). Print Screen
 /// may belong to another program than Windows' own: Photoshop Express (`PSExpressCore.exe`, whose "ScreenshotWindow" is a
 /// borderless topmost window on every monitor, seen on a user's PC where Print Screen closed the open panel), and the capture tools
-/// people bind to it in its place.
-pub const CAPTURE_EXES: [&str; 8] = [
+/// people bind to it in its place (issue 2819: PixPin's shortcut took the foreground while its overlay was up, and the dock went out
+/// of the picture with the area the user was picking).
+pub const CAPTURE_EXES: [&str; 9] = [
     "SnippingTool.exe",
     "ScreenClippingHost.exe",
     "ScreenSketch.exe",
@@ -94,6 +95,7 @@ pub const CAPTURE_EXES: [&str; 8] = [
     "Greenshot.exe",
     "Lightshot.exe",
     "flameshot.exe",
+    "PixPin.exe",
 ];
 
 /// Whether `path` (a program's path or file name) is one of [`CAPTURE_EXES`].
@@ -164,7 +166,12 @@ pub const UWP_FRAME_CLASS: &str = "ApplicationFrameWindow";
 /// `Shell_LightDismissOverlay` is the invisible, click-catching sheet Windows lays over every monitor behind the clipboard (Win+V)
 /// and emoji (Win+.) panels so a click outside closes them: it covers the screen without a title bar, so it looked like a full-screen
 /// program and the dock hid on the monitors where the panel was not (issues 1538, 1695).
-pub const SHELL_CLASSES: [&str; 9] = [
+///
+/// `#32769` is the desktop window itself, the root of every other: visible, without a title bar, as large as the primary monitor. No
+/// walk over the windows meets it, but a chain of owners can end at it: Zoom makes it the owner of its thumbnail's windows while the
+/// meeting is minimised, so the thumbnail in front was taken for a dialog of a full-screen Zoom (issue 2944).
+pub const SHELL_CLASSES: [&str; 10] = [
+    "#32769",
     "Shell_LightDismissOverlay",
     "Progman",
     "WorkerW",
@@ -592,6 +599,8 @@ mod tests {
         // (Print Screen bound to Photoshop Express)
         assert!(is_capture_exe(r"C:\Program Files\WindowsApps\AdobeSystemsIncorporated.AdobePhotoshopExpress_6.11.0.0_x64__mtcwf2zmmt10c\PSExpressCore.exe"));
         assert!(is_capture_exe("sharex.exe"));
+        // (issue 2819: PixPin's screenshot shortcut)
+        assert!(is_capture_exe(r"C:\Program Files\PixPin\PixPin.exe"));
         assert!(!is_capture_window(0));
     }
 
@@ -699,6 +708,15 @@ mod tests {
         assert!(has_maximized_frame(0x0100_0000 | 0x0004_0000 | 0x1000_0000));
         assert!(!has_maximized_frame(0x0100_0000), "maximised without a sizing frame (a game)");
         assert!(!has_maximized_frame(0x0004_0000), "a sizing frame without being maximised");
+    }
+
+    /// Read-only: the desktop window covers the primary monitor, visible and without a title bar, and a program can make it the owner
+    /// of its windows: Zoom does for its thumbnail while the meeting is minimised, and a click on it hid the dock (issue 2944).
+    #[test]
+    fn the_desktop_window_at_the_end_of_an_owner_chain_is_not_a_full_screen_program() {
+        use windows::Win32::UI::WindowsAndMessaging::GetDesktopWindow;
+        let desktop = window_info(unsafe { GetDesktopWindow() }).expect("the desktop window can be measured");
+        assert!(!is_fullscreen(Some(&desktop), desktop.rect), "{desktop:?}");
     }
 
     /// Read-only: a window that is nobody's cover carries no mark (the real marked case needs a window, which no test here shows).

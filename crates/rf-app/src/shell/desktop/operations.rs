@@ -272,7 +272,15 @@ impl DesktopView {
                 return;
             }
             cx.update(|cx| match clip {
-                Some((paths, kind)) => crate::status_center::transfer_then(cx, kind, paths, dir, move |arrived, cx| select_arrived(&this, arrived, at, cx)),
+                Some((paths, kind)) => {
+                    let cut = paths.clone();
+                    crate::status_center::transfer_then(cx, kind, paths, dir, move |arrived, cx| {
+                        if !arrived.is_empty() {
+                            crate::cut_marks::pasted(kind, &cut);
+                        }
+                        select_arrived(&this, arrived, at, cx)
+                    })
+                }
                 None => crate::status_center::paste_virtual(cx, dir, move |arrived, cx| select_arrived(&this, arrived, at, cx)),
             });
         })
@@ -666,10 +674,18 @@ impl DesktopView {
                 }
             }
             Accepts::RecycleBin => {
-                if let Err(why) = policy::change_items(self.read_only(), &[]) {
-                    return self.refuse(why, cx);
+                // Files of the Public Desktop dropped on the bin go the way Delete takes them (the question and Windows' administrator
+                // prompt, or the helper): `delete_paths` alone refused them with "not changed here" (#3205)
+                let public = self.public_dir();
+                let origins: Vec<Origin> = sources.iter().map(|p| policy::origin_of_path(p, public.as_deref())).collect();
+                match policy::delete_items(self.read_only(), self.is_scratch(), &origins) {
+                    Err(why) => self.refuse(why, cx),
+                    Ok(false) => self.delete_paths(sources, false, window, cx),
+                    Ok(true) => {
+                        let (shared, own): (Vec<PathBuf>, Vec<PathBuf>) = sources.into_iter().partition(|p| self.under_public(std::slice::from_ref(p)));
+                        self.delete_shared(shared, own, false, window, cx);
+                    }
                 }
-                self.delete_paths(sources, false, window, cx);
             }
             Accepts::Program => {
                 if let Some(program) = self.path_of(target) {

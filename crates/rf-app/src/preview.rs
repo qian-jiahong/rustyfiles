@@ -102,6 +102,11 @@ pub struct Preview {
     trace: crate::preview_trace::PaneTrace,
     /// Sniffed `.ts` classification for the current target (`true` = MPEG transport stream, `false` = text/TypeScript).
     ts_video: Option<(PathBuf, bool)>,
+    /// Two files selected in the list, or one in each pane of a split tab (issue 1915): the upper (or left pane's) one first.
+    pair: Option<(PathBuf, PathBuf)>,
+    /// Their diff, shown in place of one file's preview once "Karşılaştır" is pressed. It is never made unasked: two files that
+    /// have nothing to do with each other would fill the pane with red and green. It goes when the selection changes.
+    diff: Option<((PathBuf, PathBuf), Entity<crate::look::viewers::compare::CompareView>)>,
 }
 
 /// How long the previous thumbnail may stand in for one that is still loading.
@@ -221,6 +226,41 @@ fn table_preview(id: &'static str, text: &str, ext: &str, p: &Palette) -> AnyEle
     div().id(id).w_full().overflow_x_scroll().child(table).into_any_element()
 }
 
+/// Whether the preview asks the cache for `e`'s own picture: a content thumbnail, or the icon a program, a shortcut or a `.url` draws
+/// for itself (`icons::has_own_icon`, issue 3290). Anything else has no picture to ask for and shows the type's glyph.
+fn has_picture_to_ask(e: &Entry) -> bool {
+    icons::has_thumbnail(e) || icons::has_own_icon(e)
+}
+
+/// The pixel size the pane asks the picture for: a file's own icon comes at 256 px at most (Windows' largest), whatever the box.
+fn pane_ask_px(e: &Entry, want: u32) -> u32 {
+    if icons::has_own_icon(e) { want.min(256) } else { want }
+}
+
+/// What [`Preview::set_target`] does with the item the workspace now points at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TargetDecision {
+    /// Nothing changed in a way the pane shows: keep the stored entry and its picture.
+    Same,
+    /// The same path, size and time, but the entry's name or localized label changed (a rename's
+    /// listing just landed, issue 3526): keep the picture and text open and refresh the stored
+    /// entry only, so the name line follows. A reload here would flash the pane for no reason.
+    Renamed,
+    /// A different item, or the same path with new contents: the full reload below.
+    New,
+}
+
+/// Whether the pane keeps, refreshes or reloads for `next` beside the entry it already shows.
+fn target_decision(shown: &Option<(PathBuf, Entry)>, next: &Option<(PathBuf, Entry)>) -> TargetDecision {
+    match (shown, next) {
+        (Some((a, ea)), Some((b, eb))) if a == b && ea.modified_ms == eb.modified_ms && ea.size == eb.size => {
+            if ea.shown() == eb.shown() { TargetDecision::Same } else { TargetDecision::Renamed }
+        }
+        (None, None) => TargetDecision::Same,
+        _ => TargetDecision::New,
+    }
+}
+
 impl Preview {
     pub fn new(images: Entity<ImageCache>, cx: &mut Context<Self>) -> Self {
         cx.observe(&images, |_, _, cx| cx.notify()).detach();
@@ -256,7 +296,23 @@ impl Preview {
             wide: None,
             trace: Default::default(),
             ts_video: None,
+            pair: None,
+            diff: None,
         }
+    }
+
+    /// The two files selected in the list, or none (issue 1915). A diff that was asked for stays only while the same two are.
+    pub fn set_pair(&mut self, pair: Option<(PathBuf, PathBuf)>, cx: &mut Context<Self>) {
+        // only with the setting on (off by default): the bar would come up for any two files
+        let pair = pair.filter(|_| cx.global::<crate::settings::Settings>().preview_compare);
+        if self.pair == pair {
+            return;
+        }
+        if self.diff.as_ref().is_some_and(|(shown, _)| Some(shown) != pair.as_ref()) {
+            self.diff = None;
+        }
+        self.pair = pair;
+        cx.notify();
     }
 
     /// The thumbnail to draw for `e`: its own once loaded; meanwhile, for a short while, the
@@ -269,12 +325,13 @@ impl Preview {
             .filter(|(p, _)| p.parent() == Some(dir) && p.file_name().is_some_and(|n| n.to_string_lossy() == *e.name))
             .and_then(|(_, real)| real.parent().map(Path::to_path_buf));
         let dir = copy_dir.as_deref().unwrap_or(dir);
-        let wants = icons::has_thumbnail(e);
+        let wants = has_picture_to_ask(e);
+        let want = pane_ask_px(e, size);
         if wants {
-            self.trace.asked(size, true, self.last_thumb.is_some());
+            self.trace.asked(want, true, self.last_thumb.is_some());
         }
         // (the pane's picture is what the user waits for: it is not made behind the list's own tiles)
-        let thumb = if wants { self.images.update(cx, |c, cx| c.pane_picture(dir, e, size, cx)) } else { None };
+        let thumb = if wants { self.images.update(cx, |c, cx| c.pane_picture(dir, e, want, cx)) } else { None };
         match thumb {
             Some(im) => {
                 self.trace.shown();
@@ -355,6 +412,9 @@ impl Preview {
                     let (iw, ih) = ((s.width.0 as f32).max(1.), (s.height.0 as f32).max(1.));
                     let (bw, bh) = self.ql_box.get();
                     let k = (bw / iw).min(bh / ih);
+                    // (a program's or a shortcut's own icon is a 256 px picture of the file, not a photo to stretch over the window:
+                    //  drawn at one image pixel per screen pixel at most — issue 3290)
+                    let k = if icons::has_own_icon(&e) { k.min(window.scale_factor()) } else { k };
                     let me = cx.entity().downgrade();
                     div()
                         .size_full()
@@ -616,7 +676,10 @@ impl Preview {
             rf_win::preview_host::begin_show(owner);
             rf_win::sta::run_preview(move |_| rf_win::preview_host::media_play_from(owner, &media, None, from));
         } else if pl.started {
+            #[cfg(windows)]
             let rect = pl.rect.map(|r| windows::Win32::Foundation::RECT { left: r[0], top: r[1], right: r[2], bottom: r[3] });
+            #[cfg(not(windows))]
+            let rect = pl.rect;
             rf_win::preview_host::begin_show(owner);
             rf_win::sta::run_preview(move |_| rf_win::preview_host::media_play(owner, &media, rect));
         } else {
@@ -671,7 +734,10 @@ impl Preview {
         let first = pl.rect.is_none();
         pl.rect = Some(r);
         let from = pl.resume_at.take().filter(|_| first);
+        #[cfg(windows)]
         let rect = windows::Win32::Foundation::RECT { left: r[0], top: r[1], right: r[2], bottom: r[3] };
+        #[cfg(not(windows))]
+        let rect = r;
         if first {
             rf_win::preview_host::begin_show(owner);
         }
@@ -855,7 +921,10 @@ impl Preview {
             }
         };
         let dark = Palette::for_window(window).dark;
+        #[cfg(windows)]
         let rect = windows::Win32::Foundation::RECT { left: r[0], top: r[1], right: r[2], bottom: r[3] };
+        #[cfg(not(windows))]
+        let rect = r;
         if same_file {
             rf_win::sta::run_preview(move |_| rf_win::preview_host::reposition(rect));
         } else {
@@ -901,13 +970,21 @@ impl Preview {
 
     /// Called by the workspace whenever the focused item may have changed.
     pub fn set_target(&mut self, target: Option<(PathBuf, Entry)>, cx: &mut Context<Self>) {
-        let same = match (&self.target, &target) {
-            (Some((a, ea)), Some((b, eb))) => a == b && ea.modified_ms == eb.modified_ms && ea.size == eb.size,
-            (None, None) => true,
-            _ => false,
-        };
-        if same {
-            return;
+        match target_decision(&self.target, &target) {
+            TargetDecision::Same => return,
+            TargetDecision::Renamed => {
+                // The same file, but the name it is drawn under has changed: a rename whose listing has
+                // just landed (issue 3526), or a folder's localized label arriving. The picture and the
+                // text already open belong to this path and stay; only the stored entry is refreshed, so
+                // the name line shows the new name instead of the one from before the rename. Comparing
+                // only path, size and time used to drop this update, leaving the pane one rename behind.
+                if let (Some((_, eb)), Some((_, stored))) = (&target, &mut self.target) {
+                    *stored = eb.clone();
+                }
+                cx.notify();
+                return;
+            }
+            TargetDecision::New => {}
         }
         self.target = target;
         self.changed_at = std::time::Instant::now();
@@ -1218,9 +1295,83 @@ fn prop_row(p: &Palette, k: &'static str, v: String) -> impl IntoElement {
         .child(div().flex_1().min_w_0().overflow_hidden().child(v))
 }
 
+/// The height of the bar over the pane while two files are selected (issue 1915).
+const PAIR_BAR_H: f32 = 36.;
+
 impl Render for Preview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         tips_frame(window, cx);
+        // two files selected: a bar over the pane offers their diff (issue 1915); Quick Look's pane is never given a pair
+        let Some(pair) = self.pair.clone() else { return self.render_pane(window, cx) };
+        let p = Palette::for_window(window);
+        let diff = self.diff.as_ref().map(|(_, v)| v.clone());
+        let body = match &diff {
+            Some(v) => {
+                // a Windows preview handler's own window would stay over the diff
+                self.hide_host();
+                v.clone().into_any_element()
+            }
+            None => {
+                // the bottom pane lays its parts out from its height (`render_wide`): the bar takes its share of it
+                let wide = self.wide;
+                self.wide = wide.map(|(w, h)| (w, (h - PAIR_BAR_H).max(0.)));
+                let body = self.render_pane(window, cx);
+                self.wide = wide;
+                body
+            }
+        };
+        v_flex()
+            .size_full()
+            .child(self.pair_bar(pair, diff.is_some(), &p, cx))
+            .child(div().flex_1().min_h_0().child(body))
+            .into_any_element()
+    }
+}
+
+impl Preview {
+    /// "2 files selected · Compare", or the two names and "Back to the preview" while their diff is shown.
+    fn pair_bar(&self, pair: (PathBuf, PathBuf), shown: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let name = |x: &Path| x.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let (label, words) =
+            if shown { (format!("{}  ↔  {}", name(&pair.0), name(&pair.1)), t!("Önizlemeye dön")) } else { (t!("2 dosya seçili").to_string(), t!("Karşılaştır")) };
+        h_flex()
+            .w_full()
+            .flex_shrink_0()
+            .h(px(PAIR_BAR_H))
+            .px_3()
+            .gap_2()
+            .items_center()
+            .border_b_1()
+            .border_color(p.divider)
+            .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_sm().text_color(p.text_secondary).child(label))
+            .child(
+                div()
+                    .id("pair-compare")
+                    .flex_shrink_0()
+                    .px_3()
+                    .py_1()
+                    .rounded(theme::RADIUS_SM)
+                    .bg(p.hover)
+                    .hover(|s| s.bg(p.pressed))
+                    .cursor_pointer()
+                    .text_sm()
+                    .child(words)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.diff.take().is_none() {
+                            // a song or a video of the file under the cursor stops: the pane no longer shows it
+                            this.stop_player();
+                            let (left, right) = pair.clone();
+                            let view = cx.new(|cx| crate::look::viewers::compare::CompareView::new(left, right, cx));
+                            this.diff = Some((pair.clone(), view));
+                        }
+                        cx.notify();
+                    })),
+            )
+            .into_any_element()
+    }
+
+    /// The pane as it is for one item (what `render` shows under the bar of a pair).
+    fn render_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = Palette::for_window(window);
         let mut col = v_flex().id("preview").size_full().p_3().gap_3().overflow_y_scroll().track_scroll(&self.scroll);
         let Some((path, e)) = self.target.clone() else {
@@ -1303,7 +1454,9 @@ impl Render for Preview {
             // Settings › "Windows' icons while pictures load" › "Preview pane": what has no picture shows Windows' own big icon for its
             // type (a folder's, a program's own), as Explorer's preview pane does, instead of ours
             let preview_win_icons = cx.global::<crate::settings::Settings>().effective_windows_preview_icons().applies(e.is_dir());
-            let windows_icon = if thumb.is_none() && preview_win_icons {
+            // (a program's, a shortcut's or a `.url`'s own icon is the file's own picture, not a placeholder for one still loading: it comes
+            //  from `thumb_or_hold` whatever this setting says, so it is not asked for twice — issue 3290)
+            let windows_icon = if thumb.is_none() && preview_win_icons && !icons::has_own_icon(&e) {
                 self.images.update(cx, |c, cx| c.windows_icon(&dir, &e, 256, cx))
             } else {
                 None
@@ -1486,8 +1639,10 @@ fn broken_handler_notice(
 
 // ------------------------------------------------------------------ tooltips over the hosted preview
 
+#[cfg(windows)]
 static NEXT_TIP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+#[cfg(windows)]
 thread_local! {
     /// The tooltips on the screen that keep clear of the hosted preview (UI thread).
     static CLEAR_TIPS: std::cell::RefCell<ClearTips> = std::cell::RefCell::new(ClearTips::default());
@@ -1499,16 +1654,24 @@ thread_local! {
 /// WHY: a tooltip is drawn inside our window, and a PDF, an Office document or a video is drawn by Windows' preview handler in a
 /// window of its own that lies above ours: the toolbar's "Preview pane (Alt+P)" tooltip, which opens just above the pane, was half
 /// covered by the PDF in it (issue 1164; issue 293 is the same for the file list's hover card).
+#[cfg(windows)]
 pub fn clear_of_preview(tip: AnyView, cx: &mut App) -> AnyView {
     let id = NEXT_TIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     cx.new(|_| ClearTip { tip, id }).into()
 }
 
+#[cfg(not(windows))]
+pub fn clear_of_preview(tip: AnyView, _cx: &mut App) -> AnyView {
+    tip
+}
+
+#[cfg(windows)]
 struct ClearTip {
     tip: AnyView,
     id: u64,
 }
 
+#[cfg(windows)]
 impl Render for ClearTip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let id = self.id;
@@ -1527,6 +1690,7 @@ impl Render for ClearTip {
     }
 }
 
+#[cfg(windows)]
 impl Drop for ClearTip {
     fn drop(&mut self) {
         let id = self.id;
@@ -1539,13 +1703,18 @@ impl Drop for ClearTip {
 ///
 /// WHY: gpui keeps the view of the last tooltip after hiding it (until the next one is built), so the view's going away comes too
 /// late to close the hole: a strip of the pane's own background stayed over the PDF where the tooltip had been (issue 1164).
+#[cfg(windows)]
 fn tips_frame(window: &Window, cx: &mut App) {
     let win = window.window_handle().window_id().as_u64();
     let Some(frame) = CLEAR_TIPS.with(|t| t.borrow_mut().frame(win)) else { return };
     cx.defer(move |_| with_tips(|t| t.sweep(win, frame)));
 }
 
+#[cfg(not(windows))]
+fn tips_frame(_window: &Window, _cx: &mut App) {}
+
 /// `bounds` (window coordinates) in screen pixels, the way [`Preview::place_host`] places the host.
+#[cfg(windows)]
 fn screen_rect(bounds: Bounds<Pixels>, window: &Window) -> windows::Win32::Foundation::RECT {
     let scale = window.scale_factor();
     let origin = window.bounds().origin;
@@ -1555,6 +1724,7 @@ fn screen_rect(bounds: Bounds<Pixels>, window: &Window) -> windows::Win32::Found
 }
 
 /// Changes the tooltips with `f`; the preview thread gets the holes when they changed.
+#[cfg(windows)]
 fn with_tips(f: impl FnOnce(&mut ClearTips)) {
     let Some(holes) = CLEAR_TIPS.with(|t| {
         let mut t = t.borrow_mut();
@@ -1570,6 +1740,7 @@ fn with_tips(f: impl FnOnce(&mut ClearTips)) {
 }
 
 /// The tooltips that keep clear of the hosted preview, and the frames of the windows they are in.
+#[cfg(windows)]
 #[derive(Default)]
 struct ClearTips {
     /// (tooltip, window, the window's frame it was last drawn in, its box in screen pixels)
@@ -1580,6 +1751,7 @@ struct ClearTips {
     sent: Vec<windows::Win32::Foundation::RECT>,
 }
 
+#[cfg(windows)]
 impl ClearTips {
     fn painted(&mut self, id: u64, win: u64, at: windows::Win32::Foundation::RECT) {
         let frame = self.frames.iter().find(|(w, _)| *w == win).map_or(0, |(_, f)| *f);
@@ -1619,7 +1791,7 @@ impl ClearTips {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod clear_tip_tests {
     use super::ClearTips;
     use windows::Win32::Foundation::RECT;
@@ -1765,5 +1937,62 @@ mod tests {
         let ts_vid = (stream_path.to_path_buf(), true);
         assert_eq!(super::category_for_ts(stream_path, &stream, Some(&ts_vid)), super::Category::Video);
         assert!(super::is_playable_entry(stream_path, &stream, Some(&ts_vid)));
+    }
+
+    /// Issue 3290: a program's, a shortcut's or a `.url`'s icon is its own picture, so the pane asks for it as it asks for a photo's —
+    /// at 256 px at most, Windows' largest icon — while a type whose icon is only its type's keeps the glyph.
+    #[test]
+    fn the_pane_asks_for_a_programs_and_shortcuts_own_icon_at_256_px() {
+        use super::{has_picture_to_ask, pane_ask_px};
+        let file = |name: &str| Entry::new(name, EntryKind::File, 0, 0, 0, 0);
+        for name in ["setup.exe", "tool.scr", "Game.lnk", "docs.url"] {
+            let e = file(name);
+            assert!(has_picture_to_ask(&e), "{name}: its icon is its own picture");
+            assert_eq!(pane_ask_px(&e, 1280), 256, "{name}: asked at Windows' largest icon, not at the box");
+        }
+        // a content thumbnail is still asked at the pane's own size
+        let photo = file("photo.jpg");
+        assert!(has_picture_to_ask(&photo));
+        assert_eq!(pane_ask_px(&photo, 384), 384);
+        // a type icon is no picture to ask for, and neither is a folder named like a program
+        for e in [file("lib.dll"), file("data.msi"), file("notes.txt"), Entry::new("setup.exe", EntryKind::Dir, 0, 0, 0, 0x10)] {
+            assert!(!has_picture_to_ask(&e), "{}", e.name);
+            assert_eq!(pane_ask_px(&e, 384), 384, "{}", e.name);
+        }
+    }
+
+    /// Issue 3526: after a rename the listing arrives under the new name at the same path, size and time.
+    /// The pane must refresh its stored entry there instead of dropping it, or its name line stays one
+    /// rename behind (the old comparison ignored the name); the picture and text stay, so no reload.
+    #[test]
+    fn a_renamed_entry_at_the_same_path_refreshes_instead_of_reloading() {
+        use super::{TargetDecision, target_decision};
+        use std::path::PathBuf;
+        let path = PathBuf::from(r"C:\media\name1.mp4");
+        let shown = Some((path.clone(), Entry::new("name0.mp4", EntryKind::File, 4096, 100, 0, 0)));
+        let renamed = Some((path.clone(), Entry::new("name1.mp4", EntryKind::File, 4096, 100, 0, 0)));
+        assert_eq!(target_decision(&shown, &renamed), TargetDecision::Renamed);
+        // and the refresh `set_target` runs on that decision stores the new name
+        let mut stored = shown.clone();
+        if let (Some((_, eb)), Some((_, slot))) = (&renamed, &mut stored) {
+            *slot = eb.clone();
+        }
+        assert_eq!(stored.unwrap().1.name.as_ref(), "name1.mp4");
+        // a second rename brings the next name, never the previous one back
+        let again = Some((path.clone(), Entry::new("name2.mp4", EntryKind::File, 4096, 100, 0, 0)));
+        let mut stored = Some((path.clone(), Entry::new("name1.mp4", EntryKind::File, 4096, 100, 0, 0)));
+        assert_eq!(target_decision(&stored, &again), TargetDecision::Renamed);
+        if let (Some((_, eb)), Some((_, slot))) = (&again, &mut stored) {
+            *slot = eb.clone();
+        }
+        assert_eq!(stored.unwrap().1.name.as_ref(), "name2.mp4");
+        // the same entry again is no change, and new contents still reload
+        let same = Some((path.clone(), Entry::new("name1.mp4", EntryKind::File, 4096, 100, 0, 0)));
+        assert_eq!(target_decision(&same, &same), TargetDecision::Same);
+        let grown = Some((path.clone(), Entry::new("name1.mp4", EntryKind::File, 8192, 100, 0, 0)));
+        assert_eq!(target_decision(&same, &grown), TargetDecision::New);
+        let other = Some((PathBuf::from(r"C:\media\other.mp4"), Entry::new("other.mp4", EntryKind::File, 4096, 100, 0, 0)));
+        assert_eq!(target_decision(&same, &other), TargetDecision::New);
+        assert_eq!(target_decision(&None, &None), TargetDecision::Same);
     }
 }

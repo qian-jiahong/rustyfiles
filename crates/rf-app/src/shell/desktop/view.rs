@@ -790,7 +790,8 @@ impl DesktopView {
                 v.wall_busy = false;
                 if v.wall_gen == gen_now && v.wall_asked == Some(want) {
                     if let Some(note) = &rendered.note {
-                        log::info!("desktop wallpaper: {note}");
+                        // (a warning: a reporter's log keeps warnings only, and this line is the whole answer to "my desktop is black")
+                        log::warn!("desktop wallpaper: {note}");
                     }
                     if let Some(image) = to_render_image(&rendered.bitmap)
                         && let Some(old) = v.wall.replace(WallImage { image, size: want })
@@ -1150,6 +1151,12 @@ impl Render for DesktopView {
         crate::shell::timing::mark("desktop: first render");
         if !std::mem::replace(&mut self.focused_once, true) {
             window.focus(&self.focus, cx);
+            cx.observe_window_activation(window, |this, window, cx| {
+                if !window.is_window_active() {
+                    this.cancel_pointer(cx);
+                }
+            })
+            .detach();
         }
         // the item being renamed is gone (deleted, or renamed by another program): its box is not in the frame any more, so GPUI has
         // taken the keyboard away from it, and nothing would work until a click

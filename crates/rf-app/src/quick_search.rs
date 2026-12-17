@@ -1,6 +1,7 @@
 //! Quick search (Alt+Space by default): a small window over whatever app is in front that finds
 //! installed apps, files and folders (rustyfiles' name index), Chrome / Edge bookmarks, and
-//! offers a web search. A typed calculation is answered first (`calc.rs`; Enter copies). Enter
+//! offers a web search. A web address opens directly in the browser.
+//! A typed calculation is answered first (`calc.rs`; Enter copies). Enter
 //! opens, Ctrl+Enter shows the item in its folder, Shift+Enter previews it with DirectLook, Esc
 //! closes. What is opened often comes first, and what was chosen
 //! for the same typed letters before comes first of all ("En iyi eşleşme": see `Picks`).
@@ -33,8 +34,11 @@ pub const LAUNCH_ARG: &str = "--quick-search";
 const WIDTH: f32 = 680.;
 const ROW_H: f32 = 46.;
 /// How tall the list grows at most before it scrolls, in rows: what the default numbers of results need (4 apps, 7 files,
-/// 3 bookmarks and the web row: 15 rows, and about two more for the section titles), so only a raised number of files scrolls.
+/// 3 bookmarks and the web row: 15 rows), so only a raised number of files scrolls. The section titles have their own room
+/// ([`TITLE_H`]): counting them as result rows would hide entries when the number of files is raised (issue 2287).
 const LIST_ROWS: f32 = 17.;
+/// The height of a section title over its rows (`render`: text_xs, 8 above and 4 below).
+const TITLE_H: f32 = 28.;
 /// What a match on an app's program file name is worth less than the same match on its display name.
 const FILE_NAME_MATCH: i32 = 60;
 /// A run command's rank: under an app whose own name is exactly the query (1000), above every other app.
@@ -66,7 +70,7 @@ pub fn disable_hotkey() {
 /// This process registers the hotkey: the one rustyfiles (not DirectLook, not a test copy). `RUSTYFILES_QUICK_HOTKEY=1` lets a test
 /// copy hold it like the real one (a copy the user tries the next version with, while the installed app is not running); without it a
 /// test copy never takes the user's hotkey.
-fn hotkey_owner() -> bool {
+pub(crate) fn hotkey_owner() -> bool {
     let test_copy = std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_some() || std::env::var_os("RUSTYFILES_INSTANCE").is_some();
     !crate::background::DIRECTLOOK_PROCESS.load(std::sync::atomic::Ordering::Relaxed)
         && !NO_HOTKEY.load(std::sync::atomic::Ordering::Relaxed)
@@ -488,6 +492,10 @@ fn boost(u: &Use) -> i32 {
 /// The item was opened after `query` was typed: its use is counted ([`remember`]) and the choice is kept for those letters
 /// ([`remember_pick`]).
 pub(crate) fn remember_for(query: &str, item: &Item) {
+    // A directly entered address can contain private query parameters. Bookmarks still count as before.
+    if item.section == Section::Web && matches!(item.target, Target::Url { .. }) {
+        return;
+    }
     remember(item);
     remember_pick(query, &item.target);
 }
@@ -811,6 +819,9 @@ pub enum Target {
     Setting { launch: String, name: String },
     /// The answer to a typed calculation (`calc.rs`): copied, never opened or remembered.
     Calc { result: String },
+    /// The Recycle Bin (issue 3208): none of the search's sources stands for it, so it is offered
+    /// by its own name and opens in rustyfiles.
+    RecycleBin,
 }
 
 impl Target {
@@ -822,6 +833,7 @@ impl Target {
             Target::Web { query } => format!("web:{query}"),
             Target::Setting { launch, name } => format!("setting:{launch}:{}", name.to_lowercase()),
             Target::Calc { result } => format!("calc:{result}"),
+            Target::RecycleBin => "recycle-bin".to_string(),
         }
     }
 }
@@ -892,8 +904,71 @@ pub(crate) fn file_name(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string_lossy().into_owned())
 }
 
+/// Recognizes a whole web address without turning a file name or search phrase into a URL.
+fn direct_web_url(query: &str) -> Option<String> {
+    let query = query.trim();
+    if query.chars().any(|c| c.is_whitespace() || c.is_control() || c == '\\') {
+        return None;
+    }
+    let inferred_scheme = query.get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case("www."));
+    let url = if inferred_scheme {
+        format!("https://{query}")
+    } else {
+        let (scheme, _) = query.split_once("://")?;
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            return None;
+        }
+        query.to_string()
+    };
+    // Parse for authority validation but keep the original spelling, including any fragment.
+    let uri = url.parse::<ureq::http::Uri>().ok()?;
+    let authority = uri.authority()?;
+    let host = authority.host();
+    if authority.as_str().contains('@')
+        || !host.chars().any(|c| c.is_ascii_alphanumeric())
+        || (host.len() < authority.as_str().len() && authority.port_u16().is_none())
+        || (inferred_scheme && host.eq_ignore_ascii_case("www."))
+    {
+        return None;
+    }
+    Some(url)
+}
+
+/// Resolve a complete drive path directly, even when it has not been indexed.
+fn direct_file_path(query: &str) -> Option<Item> {
+    let query = query.trim();
+    // Explorer copies paths in double quotes, and PowerShell can quote them either way.
+    let query = query.strip_prefix('"').and_then(|path| path.strip_suffix('"'))
+        .or_else(|| query.strip_prefix('\'').and_then(|path| path.strip_suffix('\'')))
+        .unwrap_or(query);
+    let path = Path::new(query);
+    // A popup has no current folder to resolve relative paths against. A pasted network share
+    // can stall on an offline server, so only drive paths are looked up here.
+    if !path.is_absolute() || !matches!(path.components().next(), Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_))) {
+        return None;
+    }
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() && !metadata.is_dir() {
+        return None;
+    }
+    Some(Item {
+        title: file_name(path),
+        detail: path.parent().map(|parent| parent.display().to_string()).unwrap_or_default(),
+        target: Target::Path { path: path.to_path_buf(), dir: metadata.is_dir() },
+        section: Section::Files,
+        score: 0,
+    })
+}
+
 /// Searches every source for `query` (blocks: run off the UI thread).
 fn search(query: &str, engine: WebSearch, with_bookmarks: bool, index_on: bool, show_recent: bool) -> Found {
+    if let Some(url) = direct_web_url(query) {
+        let item = Item { title: url.clone(), detail: t!("Tarayıcıda aç").to_string(), target: Target::Url { url }, section: Section::Web, score: 0 };
+        return Found { items: vec![item], index_building: false, index_off: false };
+    }
+    if let Some(item) = direct_file_path(query) {
+        return Found { items: vec![item], index_building: false, index_off: false };
+    }
     if fold(query.trim()).is_empty() {
         // nothing typed: what was opened most lately, unless the setting says to show nothing (`quick_search_recent`)
         return Found { items: if show_recent { recent() } else { Vec::new() }, index_building: false, index_off: false };
@@ -936,6 +1011,16 @@ pub(crate) fn recent() -> Vec<Item> {
         .collect()
 }
 
+/// The Recycle Bin as a search result when the query matches its name: the interface language's
+/// name, and the English and Turkish names beside it, so "recycle" finds it in any language.
+/// `q` is folded, as in [`search_local`].
+fn recycle_bin_item(q: &str, lift: &impl Fn(&Target) -> i32) -> Option<Item> {
+    let title = t!("Geri dönüşüm kutusu");
+    let s = [title, "Recycle Bin", "Geri dönüşüm kutusu"].iter().filter_map(|name| score_with(name, q, true)).max()?;
+    let target = Target::RecycleBin;
+    Some(Item { score: s + lift(&target), title: title.to_string(), detail: t!("Klasör").to_string(), section: Section::Apps, target })
+}
+
 /// The sources that need no file index and answer at once: installed apps, bookmarks (when asked for) and the web search, in that
 /// order. The dock's search shows these on every keystroke and the files when they arrive. `query` must not be blank.
 pub(crate) fn search_local(query: &str, engine: WebSearch, with_bookmarks: bool) -> Vec<Item> {
@@ -968,6 +1053,11 @@ pub(crate) fn search_local(query: &str, engine: WebSearch, with_bookmarks: bool)
     }
     a.sort_by_key(|i| std::cmp::Reverse(i.score));
     items.extend(a.into_iter().take(MAX_APPS));
+    // the Recycle Bin by its name (issue 3208): it is no app, setting, bookmark or file, so no
+    // source above offers it and Start search could not find it at all
+    if let Some(item) = recycle_bin_item(&q, &lift) {
+        items.push(item);
+    }
     // Windows' settings and tools, from Windows' own catalogue (read in the background the first time: no rows until it is there)
     items.extend(crate::settings_rows::find(&q, &lift));
     // bookmarks
@@ -1215,7 +1305,7 @@ pub fn toggle(cx: &mut App) {
         window_background: theme::window_material(search_background(backdrop, glassy, opaque)),
         ..Default::default()
     };
-    match cx.open_window(opts, move |window, cx| {
+    match cx.open_window_sync(opts, move |window, cx| {
         let hwnd = crate::look::window::hwnd_of(window);
         rf_win::window::set_dark_mode(hwnd, Palette::for_window(window).dark);
         if opaque {
@@ -1406,7 +1496,10 @@ impl QuickSearch {
             (Target::App { id, name }, _) => {
                 let app = rf_win::apps::App { id: id.clone(), name: name.clone() };
                 launch(move || {
-                    if let Err(e) = rf_win::apps::launch(&app) {
+                    // through the shell thread, ahead of its queue, as Start starts an app (issue 3234: picks were not started for
+                    // minutes while the shell thread was busy, then all at once; a worker thread asking the shell itself is what the
+                    // shell thread's own comment warns about)
+                    if let Err(e) = rf_win::dock::startapps::launch(&app) {
                         log::warn!("quick search: start {}: {e:#}", app.name);
                     }
                 });
@@ -1443,6 +1536,10 @@ impl QuickSearch {
                 });
             }
             (Target::Calc { result }, _) => cx.write_to_clipboard(ClipboardItem::new_string(result.clone())),
+            (Target::RecycleBin, _) => {
+                let msg = "shell:RecycleBinFolder".to_string();
+                cx.defer(move |cx| crate::workspace::route_ipc(msg, cx));
+            }
         }
         // (an answer has nothing to preview: every way of choosing it copies and closes)
         if !matches!(how, How::Preview) || matches!(item.target, Target::Calc { .. }) {
@@ -1490,11 +1587,15 @@ impl QuickSearch {
         let wid = window.window_handle().window_id();
         let me_hwnd = crate::look::window::hwnd_of(window);
         let query = self.input.read(cx).value().to_string();
-        let ui_thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
-        unsafe {
+        #[cfg(windows)]
+        let ui_thread = unsafe {
+            let tid = windows::Win32::System::Threading::GetCurrentThreadId();
             // Release GPUI's mouse capture so the Windows shell OLE drag loop can take over.
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
-        }
+            tid
+        };
+        #[cfg(not(windows))]
+        let ui_thread = 0u32;
         rf_win::dnd::drag_asked();
         let (tx, rx) = futures::channel::oneshot::channel::<Result<u32, String>>();
         let path = press.path;
@@ -1569,6 +1670,7 @@ fn should_close_after_drag(effect: u32, me: isize, front: isize) -> bool {
 }
 
 /// The class and the program of a window, for the log: "Chrome_WidgetWin_1 of chrome.exe".
+#[cfg(windows)]
 fn window_owner(hwnd: isize) -> String {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowThreadProcessId};
@@ -1583,6 +1685,11 @@ fn window_owner(hwnd: isize) -> String {
     unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
     let exe = rf_win::switcher::source::exe_of(pid).and_then(|p| p.file_name().map(|f| f.to_string_lossy().into_owned())).unwrap_or_else(|| format!("pid {pid}"));
     format!("{class} of {exe}")
+}
+
+#[cfg(not(windows))]
+fn window_owner(_hwnd: isize) -> String {
+    "no window".into()
 }
 
 fn close_later<T>(cx: &mut Context<T>) {
@@ -1626,6 +1733,7 @@ impl QuickSearch {
             Target::Web { .. } => L::Search,
             Target::Setting { .. } => L::Settings,
             Target::Calc { .. } => L::Copy,
+            Target::RecycleBin => L::Trash,
         };
         div()
             .size(px(28.))
@@ -1642,6 +1750,28 @@ impl QuickSearch {
 
 fn img_el(i: Arc<RenderImage>) -> impl IntoElement {
     gpui_kit::img(i).size(px(28.)).object_fit(ObjectFit::Contain)
+}
+
+/// How tall the result list may grow: the screen sets one limit and [`LIST_ROWS`] the other, and the
+/// section titles get room on top of the rows, so a raised entry count still shows [`LIST_ROWS`]
+/// results instead of fewer (issue 2287).
+fn list_height(max_h: f32, notes: f32, titles: usize) -> f32 {
+    (max_h - 61. - 31. - notes).min(ROW_H * LIST_ROWS + TITLE_H * titles as f32).max(ROW_H * 2.)
+}
+
+/// Small rustyfiles mark shown in the HyperSearch box so users know which app owns the Alt+Space overlay (issue 2295).
+fn hypersearch_logo() -> Option<AnyElement> {
+    static LOGO: std::sync::OnceLock<Option<Arc<RenderImage>>> = std::sync::OnceLock::new();
+    let img = LOGO.get_or_init(|| crate::brand::small_logo_image(40)).clone()?;
+    Some(
+        div()
+            .id("qs-brand")
+            .flex_shrink_0()
+            .opacity(0.85)
+            .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new("rustyfiles HyperSearch").build(w, cx))
+            .child(gpui_kit::img(img).size(px(20.)).object_fit(ObjectFit::Contain))
+            .into_any_element(),
+    )
 }
 
 impl Render for QuickSearch {
@@ -1774,6 +1904,8 @@ impl Render for QuickSearch {
                     })),
             );
         }
+        // the section titles are list children too: the height they take is not a result row's
+        let titles = child - n;
         let on_answer = matches!(self.items.get(self.selected), Some(Item { target: Target::Calc { .. }, .. }));
         let width = WIDTH;
         let vh = window.viewport_size().height;
@@ -1782,7 +1914,7 @@ impl Render for QuickSearch {
         let notes = if self.index_building || self.index_off { 26. } else { 0. };
         // (at most LIST_ROWS rows tall, then it scrolls: with the number of files raised to 60 the window grew to most of the
         // screen's height, issue 2287)
-        let list_max = (max_h - 61. - 31. - notes).min(ROW_H * LIST_ROWS).max(ROW_H * 2.);
+        let list_max = list_height(max_h, notes, titles);
         if std::mem::take(&mut self.reveal) {
             self.scroll.scroll_to_item(selected_child);
         }
@@ -1796,7 +1928,7 @@ impl Render for QuickSearch {
             .size_full()
             .bg(fill)
             .text_color(p.text)
-            .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+            .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
                 if this.dragging {
                     cx.stop_propagation();
                     return;
@@ -1806,11 +1938,21 @@ impl Render for QuickSearch {
                     "down" if n > 0 => {
                         this.selected = (this.selected + 1) % n;
                         this.reveal = true;
+                        // the keyboard stays in the search box while it walks the list, so typing keeps working (issue 2287)
+                        this.input.update(cx, |s, cx| s.focus(window, cx));
                         cx.stop_propagation();
                         cx.notify();
                     }
                     "up" if n > 0 => {
                         this.selected = (this.selected + n - 1) % n;
+                        this.reveal = true;
+                        this.input.update(cx, |s, cx| s.focus(window, cx));
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    // Tab and Shift+Tab walk the results as the arrows do (#2743)
+                    "tab" if n > 0 && !m.control && !m.alt && !m.platform => {
+                        this.selected = (this.selected + if m.shift { n - 1 } else { 1 }) % n;
                         this.reveal = true;
                         cx.stop_propagation();
                         cx.notify();
@@ -1848,7 +1990,8 @@ impl Render for QuickSearch {
                                     d.child(crate::seasonal::frost_corners(corner, 0., p.dark))
                                 })
                                 .child(Icon::new(L::Search).size(px(20.)).text_color(p.text_secondary))
-                                .child(div().flex_1().text_lg().child(crate::text_menu::input(&self.input).appearance(false))),
+                                .child(div().flex_1().text_lg().child(crate::text_menu::input(&self.input).appearance(false)))
+                                .children(hypersearch_logo()),
                         )
                         .when(n > 0 || self.index_building, |d| d.child(div().h(px(1.)).w_full().bg(p.divider)))
                         .when(self.index_building, |d| {
@@ -1857,7 +2000,9 @@ impl Render for QuickSearch {
                         .when(self.index_off && n > 0, |d| {
                             d.child(div().px_4().pt_2().text_xs().text_color(p.text_tertiary).child(t!("Dosya araması kapalı: Ayarlar'da ad dizinini açın")))
                         })
-                        .child(div().id("qs-list").max_h(px(list_max)).overflow_y_scroll().track_scroll(&self.scroll).child(list))
+                        // (the list itself is the scrolled element: the scroll handle indexes its children, the section
+                        // titles and the rows, so bringing the selected row into view works past the first one, issue 2287)
+                        .child(list.id("qs-list").max_h(px(list_max)).overflow_y_scroll().track_scroll(&self.scroll))
                         .when(n > 0, |d| {
                             d.child(
                                 h_flex()
@@ -1916,6 +2061,18 @@ impl Render for QuickSearch {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn the_section_titles_do_not_take_result_rows_away() {
+        use super::{LIST_ROWS, ROW_H, TITLE_H, list_height};
+        // a full list: best match, apps, settings, files, bookmarks, web
+        let titles = 6;
+        let entries = |h: f32| ((h - TITLE_H * titles as f32) / ROW_H).floor();
+        assert_eq!(entries(list_height(1600., 0., titles)), LIST_ROWS, "a raised entry count shows every visible row");
+        // a short screen still sets the height, and two rows stay
+        assert!(list_height(400., 0., titles) <= 400. - 61. - 31.);
+        assert_eq!(list_height(150., 26., titles), ROW_H * 2.);
+    }
+
+    #[test]
     fn the_search_uses_the_file_managers_backdrop() {
         use super::{BackdropPref, search_background};
         use super::WindowBackgroundAppearance::*;
@@ -1930,7 +2087,7 @@ mod tests {
     }
 
     // (not `super::*`: gpui's own `test` attribute would come with it)
-    use super::{Bookmark, WebSearch, fold, parse_bookmarks, score, score_with, web_url};
+    use super::{Bookmark, Section, Target, WebSearch, direct_web_url, drag_path, fold, parse_bookmarks, recycle_bin_item, score, score_with, search, web_url};
 
     #[test]
     fn forgetting_one_item_takes_its_use_and_its_choices_and_nothing_else() {
@@ -1983,6 +2140,77 @@ mod tests {
             "other":{"type":"folder","children":[]},"synced":{"type":"folder","children":[]}},"version":1}"#;
         let b = parse_bookmarks(json);
         assert_eq!(b, vec![Bookmark { name: "GitHub".into(), url: "https://github.com/".into() }, Bookmark { name: "https://docs.rs/".into(), url: "https://docs.rs/".into() }]);
+    }
+
+    #[test]
+    fn pasted_file_and_folder_paths_find_the_exact_target_without_an_index() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let folder = std::env::temp_dir().join(format!("rustyfiles path test {} {stamp}", std::process::id()));
+        let file = folder.join("sample image.png");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(&file, []).unwrap();
+
+        let look_up = |path: &std::path::Path, dir| {
+            let path_text = path.display();
+            [path_text.to_string(), format!("  \"{path_text}\"  "), format!("'{path_text}'")]
+                .map(|query| (search(&query, WebSearch::Google, false, false, false), path.to_path_buf(), dir))
+        };
+        let results = look_up(&file, false).into_iter().chain(look_up(&folder, true));
+        let missing = super::direct_file_path(&folder.join("missing.png").display().to_string());
+
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_dir(&folder).unwrap();
+
+        for (found, path, dir) in results {
+            assert_eq!(found.items.len(), 1);
+            assert_eq!(found.items[0].section, Section::Files);
+            assert_eq!(found.items[0].target, Target::Path { path, dir });
+            assert!(!found.index_building && !found.index_off);
+        }
+        assert!(missing.is_none());
+        assert!(super::direct_file_path(r"sample image.png").is_none());
+        assert!(super::direct_file_path(r"C:sample image.png").is_none());
+    }
+
+    #[test]
+    fn a_pasted_web_address_is_the_direct_result() {
+        for (query, url) in [
+            (" https://example.com/path?q=a%20b&key=2#part \r\n", "https://example.com/path?q=a%20b&key=2#part"),
+            ("HTTP://localhost:8080", "HTTP://localhost:8080"),
+            ("http://[::1]:8080/test", "http://[::1]:8080/test"),
+            ("www.example.com/path", "https://www.example.com/path"),
+        ] {
+            let found = search(query, WebSearch::Google, false, false, false);
+            assert_eq!(found.items.len(), 1);
+            let item = &found.items[0];
+            assert_eq!(item.section, Section::Web);
+            assert!(matches!(&item.target, Target::Url { url: actual } if actual == url));
+            assert!(!found.index_building && !found.index_off);
+        }
+    }
+
+    #[test]
+    fn only_whole_http_and_https_addresses_open_directly() {
+        for query in [
+            "release.notes", "search https://example.com", "https://example.com another word",
+            "https://example.com\nhttps://example.org", "file:///C:/notes.txt", "javascript:alert(1)",
+            "ms-settings://display", "https://", "https:///path", "https://:443",
+            "https://example.com:notaport", "https://name@example.com", r"https://example.com\path", "www.",
+        ] {
+            assert_eq!(direct_web_url(query), None, "{query}");
+        }
+    }
+
+    #[test]
+    fn the_recycle_bin_is_found_by_its_name_in_any_language() {
+        // issue 3208: Start search offered no Recycle Bin, because no source stands for it
+        for q in ["recycle", "recycle bin", "geri", "geri donusum"] {
+            let item = recycle_bin_item(&fold(q), &|_| 0).unwrap_or_else(|| panic!("{q} finds the Recycle Bin"));
+            assert_eq!(item.target, Target::RecycleBin);
+            assert_eq!(item.target.key(), "recycle-bin");
+        }
+        assert!(recycle_bin_item(&fold("notepad"), &|_| 0).is_none());
+        assert_eq!(drag_path(&Target::RecycleBin), None);
     }
 
     #[test]

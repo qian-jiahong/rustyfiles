@@ -256,7 +256,14 @@ fn lookup_handler_with(ext: &str, reg: &impl HandlerReg) -> HandlerLookup {
         let shellex = format!("{root}\\shellex\\{PREVIEW_HANDLER_IID}");
         if reg.hkcr_exists(&shellex) {
             return match reg.hkcr_default(&shellex) {
-                Some(raw) => validate_clsid(ext, &raw, reg),
+                // This walk only tells a broken entry from no handler. Whether a handler is used
+                // stays with AssocQueryString above, as before #2444: a valid CLSID reached only
+                // here (e.g. Windows Media Player's handler on a ProgID that the association
+                // query skips) would replace our own media player for .avi, .wmv, .aac...
+                Some(raw) => match validate_clsid(ext, &raw, reg) {
+                    HandlerLookup::Found(_) => HandlerLookup::None,
+                    broken => broken,
+                },
                 None => HandlerLookup::EmptyKey { ext },
             };
         }
@@ -361,11 +368,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             let ready = unsafe { mp.GetMediaItem() }.is_ok();
             let started = ready && {
-                if muted_for_tests() {
-                    unsafe {
-                        let _ = mp.SetMute(true);
-                    }
-                }
+                apply_sound(&mp);
                 // (the place it was left at, once: the position can only be set when the file is open)
                 let from = HOST.with(|h| h.try_borrow_mut().ok().and_then(|mut h| h.as_mut()?.player.as_mut()?.start_at.take()));
                 if let Some(secs) = from {
@@ -387,6 +390,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     Some(p.pending_play == 0)
                 })
             });
+            if give_up == Some(true) && !started {
+                // issue 3378: the file never opened in time, so Play was never reached.
+                log::info!("media player: gave up waiting for the media item to open (black preview)");
+            }
             if started || give_up != Some(false) {
                 HOST.with(|h| {
                     if let Ok(mut h) = h.try_borrow_mut() {
@@ -426,6 +433,47 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 /// Automated UI tests set this: a test must never make a sound.
 fn muted_for_tests() -> bool {
     std::env::var_os("RUSTYFILES_MUTE").is_some()
+}
+
+/// The volume (0..1, as f32 bits) and mute the look window asked for: kept here so a file that is still opening gets
+/// them when it starts (a heavy clip played by Windows had no volume control at all, Discord "volume slider" thread).
+static SOUND_VOLUME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000);
+static SOUND_MUTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The volume to give MFPlay for `volume` (0..1) and `muted`; a test run stays silent whatever was asked.
+fn sound_level(volume: f32, muted: bool, tests: bool) -> (f32, bool) {
+    (if volume.is_finite() { volume.clamp(0.0, 1.0) } else { 1.0 }, muted || tests)
+}
+
+fn apply_sound(mp: &windows::Win32::Media::MediaFoundation::IMFPMediaPlayer) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (v, m) = sound_level(f32::from_bits(SOUND_VOLUME.load(Relaxed)), SOUND_MUTE.load(Relaxed), muted_for_tests());
+    unsafe {
+        let _ = mp.SetVolume(v);
+        let _ = mp.SetMute(m);
+    }
+}
+
+/// Sets the volume (0..1) and mute of the video Windows plays, now and for the file that opens next. STA thread.
+pub fn media_set_sound(volume: f32, muted: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    SOUND_VOLUME.store(volume.to_bits(), Relaxed);
+    SOUND_MUTE.store(muted, Relaxed);
+    if let Some(mp) = current_player() {
+        apply_sound(&mp);
+    }
+}
+
+#[cfg(test)]
+mod sound_tests {
+    #[test]
+    fn level_is_clamped_and_tests_stay_silent() {
+        assert_eq!(super::sound_level(0.5, false, false), (0.5, false));
+        assert_eq!(super::sound_level(1.7, false, false), (1.0, false));
+        assert_eq!(super::sound_level(-1.0, true, false), (0.0, true));
+        assert_eq!(super::sound_level(f32::NAN, false, false), (1.0, false));
+        assert_eq!(super::sound_level(0.5, false, true), (0.5, true));
+    }
 }
 
 /// Whether `path` is audio / video our own player tries (Media Foundation decides in the end).
@@ -515,7 +563,7 @@ pub fn media_play(owner: isize, path: &Path, rect: Option<RECT>) {
 /// [`media_play`] that starts a file that is not open yet at `start` seconds instead of at its beginning (the preview pane's "go
 /// on where it was left"). A file that is already open goes on from where it is, whatever `start` says.
 pub fn media_play_from(owner: isize, path: &Path, rect: Option<RECT>, start: Option<f64>) {
-    use windows::Win32::Media::MediaFoundation::{IMFPMediaPlayer, MFP_OPTION_NONE};
+    use windows::Win32::Media::MediaFoundation::{IMFPMediaPlayer, MFP_OPTION_NO_REMOTE_DESKTOP_OPTIMIZATION};
     use windows::Win32::UI::WindowsAndMessaging::SetTimer;
     use windows_core::Interface;
     let Some(hwnd) = ensure_host_window() else { return };
@@ -538,7 +586,12 @@ pub fn media_play_from(owner: isize, path: &Path, rect: Option<RECT>, start: Opt
         let w = wide(path);
         let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
         // SAFETY: the documented MFPCreateMediaPlayer signature; `raw` receives an owned reference
-        let hr = unsafe { create(PCWSTR(w.as_ptr()), windows_core::BOOL(0), MFP_OPTION_NONE, std::ptr::null_mut(), hwnd, &mut raw) };
+        // WHY (issue 3378): MFPlay's remote-desktop optimization redirects video straight to the RDP
+        // client. In an RDP session it only initializes once per process: after the first player is
+        // Shutdown, every player re-created on this host renders black and never starts (the
+        // timeline stays put). Opting out keeps MFPlay rendering into our own window on every play.
+        // The flag is a no-op outside Remote Desktop Services.
+        let hr = unsafe { create(PCWSTR(w.as_ptr()), windows_core::BOOL(0), MFP_OPTION_NO_REMOTE_DESKTOP_OPTIMIZATION, std::ptr::null_mut(), hwnd, &mut raw) };
         if hr.is_err() || raw.is_null() {
             log::info!("media player: can't open {} ({hr:?})", path.display());
             return;
@@ -620,9 +673,7 @@ fn set_playing(want: Option<bool>) -> Option<bool> {
     })?;
     unsafe {
         if play && ready {
-            if muted_for_tests() {
-                let _ = mp.SetMute(true);
-            }
+            apply_sound(&mp);
             let _ = mp.Play();
             let _ = mp.UpdateVideo();
         } else if play {
@@ -1573,6 +1624,7 @@ mod lookup_tests {
         let mut reg = FakeReg::default();
         reg.set_default(&format!(".pdf\\shellex\\{PREVIEW_HANDLER_IID}"), SAMPLE_CLSID);
         reg.add_key(&format!("CLSID\\{SAMPLE_CLSID}\\InprocServer32"));
+        reg.assoc_handler = Some(SAMPLE_CLSID.into());
         let expected = GUID::try_from("3A84F9C2-6164-485C-A7D9-4B27F8AC009E").unwrap();
         assert_eq!(lookup_handler_with("PDF", &reg), HandlerLookup::Found(expected));
 
@@ -1580,18 +1632,35 @@ mod lookup_tests {
         local.set_default(".pdf", "PDFXEdit.PDF");
         local.set_default(&format!("PDFXEdit.PDF\\shellex\\{PREVIEW_HANDLER_IID}"), SAMPLE_CLSID);
         local.add_key(&format!("CLSID\\{SAMPLE_CLSID}\\LocalServer32"));
+        local.assoc_handler = Some(SAMPLE_CLSID.into());
         assert_eq!(lookup_handler_with("pdf", &local), HandlerLookup::Found(expected));
 
         let mut wow64 = FakeReg::default();
         wow64.set_default(&format!("SystemFileAssociations\\.pdf\\shellex\\{PREVIEW_HANDLER_IID}"), SAMPLE_CLSID);
         wow64.add_key(&format!("WOW6432Node\\CLSID\\{SAMPLE_CLSID}\\InprocServer32"));
+        wow64.assoc_handler = Some(SAMPLE_CLSID.into());
         assert_eq!(lookup_handler_with("pdf", &wow64), HandlerLookup::Found(expected));
 
         // a packaged (MSIX) COM class has no HKCR\CLSID server key: not reported as broken
         let mut packaged = FakeReg::default();
         packaged.set_default(&format!(".pdf\\shellex\\{PREVIEW_HANDLER_IID}"), SAMPLE_CLSID);
         packaged.add_key(&format!("PackagedCom\\ClassIndex\\{SAMPLE_CLSID}"));
+        packaged.assoc_handler = Some(SAMPLE_CLSID.into());
         assert_eq!(lookup_handler_with("pdf", &packaged), HandlerLookup::Found(expected));
+    }
+
+    #[test]
+    fn a_valid_handler_only_the_walk_reaches_is_not_used() {
+        // #2444 follow-up: .avi's ProgID carries Windows Media Player's preview handler, but the
+        // association query returns none, so the built-in player must keep the file.
+        let mut reg = FakeReg::default();
+        reg.set_default(".avi", "WMP11.AssocFile.AVI");
+        reg.set_value(".avi", "PerceivedType", "video");
+        reg.set_default(&format!("WMP11.AssocFile.AVI\\shellex\\{PREVIEW_HANDLER_IID}"), SAMPLE_CLSID);
+        reg.add_key(&format!("CLSID\\{SAMPLE_CLSID}\\InprocServer32"));
+        assert_eq!(lookup_handler_with("avi", &reg), HandlerLookup::None);
+        reg.set_default(&format!("SystemFileAssociations\\video\\shellex\\{PREVIEW_HANDLER_IID}"), SAMPLE_CLSID);
+        assert_eq!(lookup_handler_with("avi", &reg), HandlerLookup::None);
     }
 
     #[test]

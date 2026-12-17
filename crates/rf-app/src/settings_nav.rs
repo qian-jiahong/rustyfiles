@@ -168,7 +168,7 @@ pub static SUBS: [SubInfo; 47] = [
     s(Sub::Addons, Cat::Addons, L::Package, "Eklenti mağazası", "Eklentileri ve temaları kurma, kaldırma", true),
     s(Sub::Ferry, Cat::Addons, L::Send, "Ferry", "Yakındaki cihazlara dosya gönderme", true),
     s(Sub::Organizer, Cat::Addons, L::WandSparkles, "Dosya düzenleyici", "Klasörleri kurallarla düzenleme", true),
-    s(Sub::Performance, Cat::Advanced, L::Gauge, "Performans", "Çizim yöntemi, performans bilgisi", true),
+    s(Sub::Performance, Cat::Advanced, L::Gauge, "Performans", "Performans bilgisi", true),
     s(Sub::Admin, Cat::Advanced, L::ShieldCheck, "Yönetici izinleri", "Yönetici izni gereken özellikler", true),
     s(Sub::Developer, Cat::Advanced, L::Code, "Geliştirici", "Düzenleyici, Git durumu", true),
     s(Sub::Diagnostics, Cat::Advanced, L::FileText, "Tanılama", "Günlük dosyası, önbellek, betikler", true),
@@ -384,6 +384,8 @@ mod tests {
         assert_eq!(place_from_arg("shell"), Place::cat(Cat::Shell));
         // DirectLook's own "Settings" (its tray menu) opens its page, as it always did (review)
         assert_eq!(place_from_arg("directlook"), Place::sub(Sub::LookWindow));
+        // Edit panel in the control centre opens the page that holds its card (issue 3067)
+        assert_eq!(place_from_arg("shell/dockright"), Place::sub(Sub::DockRight));
         // a sub-page of the old page's category holds what the old page had
         for page in [Page::General, Page::Appearance, Page::Advanced] {
             let old = from_old(page);

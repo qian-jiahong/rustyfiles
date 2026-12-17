@@ -60,7 +60,7 @@ pub struct KeyLayer {
     given_up: bool,
     held: Held,
     /// The keys whose press was swallowed and whose release is still to come, indexed by `combo_slot`.
-    combo_down: [bool; 21],
+    combo_down: [bool; 23],
     /// The mask key was sent for the current Windows-key hold because a chord of ours took a key.
     combo_masked: bool,
     /// The keyboard's own state, asked once at the press of E or D (see `on_event`); `None` in the layer's unit tests that do not need it.
@@ -78,7 +78,7 @@ impl KeyLayer {
             seq: 0,
             given_up: false,
             held: Held { lwin: win_left, rwin: win_right, ..Held::default() },
-            combo_down: [false; 21],
+            combo_down: [false; 23],
             combo_masked: false,
             probe: None,
         }
@@ -137,7 +137,15 @@ impl KeyLayer {
         let mut taken = false;
         // (with only Win+E wanted the Windows key is watched for that chord alone: its tap stays Windows')
         let win_key = self.shared.win_on();
-        if (win_key || self.shared.win_e_on()) && !stale {
+        // A Windows key that came in while the callback sat in its own SendInput passed to the system long ago, with no mask between
+        // its press and release. Acting on it now (a tap: a second Start toggle and a mask that comes too late) would open OUR Start
+        // on top of the Windows one that has opened already (issue 3238): the layer only learns which Windows keys are held.
+        if k.late {
+            self.win.observe_unseen(k.vk, k.down, k.injected());
+            if !self.win.any_down() {
+                self.combo_masked = false;
+            }
+        } else if (win_key || self.shared.win_e_on()) && !stale {
             let shell_combos = win_key && self.shared.combos_on();
             // About to decide on a chord with a Windows key believed down: ask the keyboard once.
             // If neither Windows key is down, the belief is stale, so let the typing pass.
@@ -159,10 +167,11 @@ impl KeyLayer {
                     self.shared.post(Posted::StartTap);
                 }
                 WinOutcome::Combo(c)
-                    if (shell_combos && c != super::machine::Combo::Search)
+                    if (shell_combos && !matches!(c, super::machine::Combo::Search | super::machine::Combo::ControlCentre | super::machine::Combo::Notifications))
                         || (c == super::machine::Combo::Explorer && self.shared.win_e_on())
                         || (matches!(c, super::machine::Combo::App(_)) && win_key && self.shared.digits_on())
-                        || (c == super::machine::Combo::Search && win_key && self.shared.search_on()) =>
+                        || (c == super::machine::Combo::Search && win_key && self.shared.search_on())
+                        || (win_key && self.shared.panel_on(c)) =>
                 {
                     // one mask for the hold: the system will see the Windows key go down and up with nothing between
                     if !self.combo_masked {
@@ -288,6 +297,9 @@ fn combo_slot(vk: u32) -> Option<usize> {
         super::machine::VK_Q => Some(18),
         // (Win+Tab with no Explorer: the switcher, issue 2731)
         super::machine::VK_TAB => Some(20),
+        // (Win+A and Win+N: the dock's control centre and notifications)
+        super::machine::VK_A => Some(21),
+        super::machine::VK_N => Some(22),
         _ => None,
     }
 }
@@ -379,6 +391,22 @@ mod tests {
         assert!(!r.win_up(VK_LWIN), "the release passes");
         assert_eq!(r.mask.sent(), 1, "the mask went in during the release's callback, before the release was let through");
         assert_eq!(r.posted(), vec![Posted::StartTap]);
+    }
+
+    #[test]
+    fn a_tap_told_late_is_not_acted_on_and_the_next_tap_still_is() {
+        // the second tap of a double tap came in while the first one's mask was inside SendInput: it passed already, so no Start
+        // toggle and no mask now (issue 3238)
+        let mut r = rig();
+        r.feed.push_raw_late(VK_LWIN, 0x5B, 0, true);
+        r.feed.push_raw_late(VK_LWIN, 0x5B, 0, false);
+        assert_eq!(r.mask.sent(), 0, "a mask after the release has passed would be too late");
+        assert_eq!(r.posted(), vec![]);
+        // and the layer's belief is back in step: the next ordinary tap is a tap
+        r.win_down(VK_LWIN);
+        r.win_up(VK_LWIN);
+        assert_eq!(r.posted(), vec![Posted::StartTap]);
+        assert_eq!(r.mask.sent(), 1);
     }
 
     #[test]
@@ -1017,6 +1045,39 @@ mod tests {
         r.feed.push_raw(VK_LSHIFT, SCAN_SHIFT, 0, false);
         r.win_up(VK_LWIN);
         assert_eq!(r.posted(), vec![Posted::WinCombo(Combo::Snip)]);
+    }
+
+    /// Win+A and Win+N open the dock's control centre and notifications while the dock says so (each on its own), and are Windows'
+    /// otherwise, also while the other chords are ours (no Explorer: nothing answers them then, but that is the dock's setting to make).
+    #[test]
+    fn win_a_and_win_n_are_taken_only_while_their_panel_is_the_docks() {
+        use crate::winkey::machine::{Combo, VK_A, VK_N};
+        const SCAN_A: u32 = 0x1E;
+        const SCAN_N: u32 = 0x31;
+        let mut r = combo_rig(false);
+        for (key, scan) in [(VK_A, SCAN_A), (VK_N, SCAN_N)] {
+            r.win_down(VK_LWIN);
+            assert!(!r.feed.push_raw(key, scan, 0, true), "off: {key:#x} passes");
+            r.feed.push_raw(key, scan, 0, false);
+            r.win_up(VK_LWIN);
+        }
+        assert!(r.posted().is_empty());
+        r.shared.set_panels(true, false);
+        r.win_down(VK_LWIN);
+        assert!(r.feed.push_raw(VK_A, SCAN_A, 0, true), "the control centre is ours: Win+A is swallowed");
+        assert!(r.feed.push_raw(VK_A, SCAN_A, 0, false), "and its release");
+        r.win_up(VK_LWIN);
+        r.win_down(VK_LWIN);
+        assert!(!r.feed.push_raw(VK_N, SCAN_N, 0, true), "the notifications are not: Win+N passes");
+        r.feed.push_raw(VK_N, SCAN_N, 0, false);
+        r.win_up(VK_LWIN);
+        assert_eq!(r.posted(), vec![Posted::WinCombo(Combo::ControlCentre)]);
+        r.shared.set_panels(false, true);
+        r.win_down(VK_LWIN);
+        assert!(r.feed.push_raw(VK_N, SCAN_N, 0, true));
+        assert!(r.feed.push_raw(VK_N, SCAN_N, 0, false));
+        r.win_up(VK_LWIN);
+        assert_eq!(r.posted(), vec![Posted::WinCombo(Combo::Notifications)]);
     }
 
     #[test]

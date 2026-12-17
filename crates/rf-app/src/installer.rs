@@ -55,8 +55,8 @@ pub fn applies_update_at_start(first_arg: Option<&str>, packaged: bool, pending:
 /// First thing in `main`: Velopack's install / update / uninstall hooks run here and exit.
 pub fn startup() {
     let first = std::env::args().nth(1);
-    // read only: the settings are loaded properly later, with their side effects
-    let dismissed = crate::settings::Settings::load_readonly().and_then(|s| s.dismissed_update);
+    // one value only: the settings are loaded properly later, with their side effects (a full parse here also delayed every forwarded launch)
+    let dismissed = crate::settings::Settings::dismissed_update_only();
     let pending = dismissed.as_ref().and_then(|_| manager()).and_then(|um| um.get_update_pending_restart()).map(|asset| asset.Version);
     VelopackApp::build()
         .set_auto_apply_on_startup(applies_update_at_start(first.as_deref(), rf_win::package::is_packaged(), pending.as_deref(), dismissed.as_deref()))
@@ -64,7 +64,10 @@ pub fn startup() {
             after_install_or_update();
             dialogs_on_by_default();
         })
-        .on_after_update_fast_callback(|_| after_install_or_update())
+        .on_after_update_fast_callback(|_| {
+            after_install_or_update();
+            remember_dialogs_turned_off();
+        })
         .on_before_uninstall_fast_callback(|_| before_uninstall())
         .run();
 }
@@ -93,9 +96,27 @@ fn after_install_or_update() {
 
 /// A fresh install turns on rustyfiles' Open/Save dialogs (per user, no admin rights; Settings →
 /// Advanced turns them off). Updates don't, so someone who turned them off keeps them off.
+///
+/// Running Setup again over an installed copy is an update done by hand, and it comes here as an install (issue 3007: the switch
+/// came back on with every such update). What keeps it off is the mark of a switch turned off by hand (`crate::set_file_dialogs`),
+/// not the presence of old settings: an uninstall takes the registration away and leaves no mark, so installing again turns the
+/// dialogs on as a first install does, and so does an install after the portable copy.
 fn dialogs_on_by_default() {
-    if !rf_win::dialog_reg::is_enabled(rf_win::dialog_reg::CLASSES) {
+    if turns_dialogs_on(rf_win::dialog_reg::is_enabled(rf_win::dialog_reg::CLASSES), crate::file_dialogs_turned_off_by_hand()) {
         let _ = crate::dialog_registration(crate::DialogReg::Enable);
+    }
+}
+
+/// Whether an install turns the Open/Save dialogs on: when they are off and it was not the user who turned them off.
+fn turns_dialogs_on(already_on: bool, turned_off_by_hand: bool) -> bool {
+    !already_on && !turned_off_by_hand
+}
+
+/// An update of an installed copy that finds the dialogs off: the install had turned them on, so the user turned them off, in a
+/// version that left no mark of that yet. The mark is written now, for the next Setup run by hand (issue 3007).
+fn remember_dialogs_turned_off() {
+    if !rf_win::dialog_reg::is_enabled(rf_win::dialog_reg::CLASSES) {
+        crate::mark_file_dialogs_off(true);
     }
 }
 
@@ -123,6 +144,12 @@ fn before_uninstall() {
     std::thread::sleep(Duration::from_millis(500));
     // and so does a running dock (a process of its own that outlives rustyfiles' window)
     crate::dock::control::stop_for_update();
+    // The add-ons live beside rustyfiles' folder, so the uninstall would leave them (see `addons::root`): HyperDownload's browser
+    // and "Open with" entries go first, while its program is there, then the folder (what a running add-on holds stays).
+    crate::hyperdownload::unregister_host();
+    if let Some(root) = crate::addons::root().filter(|r| !r.starts_with(crate::settings::local_data_dir().unwrap_or_default())) {
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -627,10 +654,12 @@ pub fn count_start(cx: &mut gpui_kit::App) {
     }
 }
 
-/// Whether the first start takes over folders: not for a portable copy (it leaves the registry alone) and not when another file
-/// manager already opens folders for this user (taking that over would be a surprise; Quick setup offers it instead).
-fn takes_over_at_first_start(portable: bool, other_handler: bool) -> bool {
-    !portable && !other_handler
+/// Whether the first start takes over folders: not for a portable copy (it leaves the registry alone), not when another file
+/// manager already opens folders for this user (taking that over would be a surprise; Quick setup offers it instead), and not for
+/// the Microsoft Store edition (its policy 10.2.8: Windows settings change only with the user's consent, so there the user turns it
+/// on in Settings or Quick setup).
+fn takes_over_at_first_start(portable: bool, other_handler: bool, packaged: bool) -> bool {
+    !portable && !other_handler && !packaged
 }
 
 /// A new install opens folders in rustyfiles from the start (the user, 2026-12-07: "otherwise why would they download it"):
@@ -645,7 +674,7 @@ fn first_start_defaults(cx: &mut gpui_kit::App) {
             .spawn(async move {
                 let classes = rf_win::default_fm::CLASSES;
                 let other = rf_win::default_fm::other_folder_handler(classes).is_some_and(|o| o.program_exists);
-                if !takes_over_at_first_start(portable, other) {
+                if !takes_over_at_first_start(portable, other, rf_win::package::is_packaged()) {
                     return false;
                 }
                 let Ok(exe) = std::env::current_exe().map(|e| rf_win::package::launch_path(&e)) else { return false };
@@ -668,7 +697,15 @@ fn first_start_defaults(cx: &mut gpui_kit::App) {
 
 #[cfg(test)]
 mod tests {
-    use super::{DAY_MS, build_stamp, donate_answered, donate_due, is_beta, star_due, takes_betas, takes_over_at_first_start, within};
+    use super::{DAY_MS, build_stamp, donate_answered, donate_due, is_beta, star_due, takes_betas, takes_over_at_first_start, turns_dialogs_on, within};
+
+    #[test]
+    fn an_install_turns_the_open_save_dialogs_on_unless_the_user_turned_them_off() {
+        assert!(turns_dialogs_on(false, false), "a first install, and an install after an uninstall or after the portable copy");
+        assert!(!turns_dialogs_on(false, true), "Setup run again by someone who turned them off (issue 3007)");
+        assert!(!turns_dialogs_on(true, false));
+        assert!(!turns_dialogs_on(true, true));
+    }
 
     #[test]
     fn the_build_stamp_reads_year_first() {
@@ -679,9 +716,10 @@ mod tests {
     /// A new install takes over folders, unless it is a portable copy or another file manager opens them already.
     #[test]
     fn the_first_start_takes_over_folders_only_when_nothing_else_does() {
-        assert!(takes_over_at_first_start(false, false));
-        assert!(!takes_over_at_first_start(true, false), "a portable copy leaves the registry alone");
-        assert!(!takes_over_at_first_start(false, true), "another file manager is kept");
+        assert!(takes_over_at_first_start(false, false, false));
+        assert!(!takes_over_at_first_start(true, false, false), "a portable copy leaves the registry alone");
+        assert!(!takes_over_at_first_start(false, true, false), "another file manager is kept");
+        assert!(!takes_over_at_first_start(false, false, true), "the Store edition asks first");
     }
     use std::time::Duration;
 

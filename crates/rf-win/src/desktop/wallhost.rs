@@ -1,5 +1,5 @@
 //! The shell-mode live wallpaper host (issues #1310, #961, #332): gives live wallpaper apps
-//! (Wallpaper Engine, Lively Wallpaper, Sucrose, Rainmeter) the `Progman` / `WorkerW` window
+//! (Wallpaper Engine, Lively Wallpaper, Welpeper Live, Sucrose, Rainmeter) the `Progman` / `WorkerW` window
 //! hierarchy they expect when Explorer is not running, without calling `SetShellWindow`.
 //!
 //! WHY NOT `SetShellWindow`: rustyfiles' shell mode detection (`shellhost::mode`), `rf-shellguard`,
@@ -263,12 +263,81 @@ pub fn active_wallpaper_rects() -> Vec<Rect> {
         }
         return out;
     }
-    let Some(worker) = explorer_worker_hwnd() else {
-        return Vec::new();
-    };
     let mut out = Vec::new();
-    collect_visible_child_rects(worker, &mut out);
+    if let Some(worker) = explorer_worker_hwnd() {
+        collect_visible_child_rects(worker, &mut out);
+    }
+    // Some wallpaper apps on Windows 11 24H2+ parent their window straight to Explorer's `Progman`
+    // instead of its `WorkerW`; without this the cover stays opaque and hides them.
+    if out.is_empty() {
+        let shell = unsafe { GetShellWindow() };
+        if !shell.0.is_null() && !is_shell_app_runtime(&crate::shellhost::mode::owner_of(shell.0 as isize).program) {
+            collect_visible_child_rects(shell, &mut out);
+        }
+    }
     out
+}
+
+/// What a live wallpaper app attached to the desktop layer, for the log: one text per window (class, program, parent, styles,
+/// rectangle, shown or not), after one text for the host itself. Read-only.
+///
+/// WHY (Discord, 2026-12-17): with "Live wallpaper apps" on and Wallpaper Engine running, one reporter's desktop as the shell was
+/// black, while the same setup drew here (Windows 11 build 26300: a layered `WPEDesktopDX11Window` inside our `WorkerW`). The log
+/// held nothing about what was attached, where and in which layout, so the two could not be told apart.
+pub fn describe_attached() -> Vec<String> {
+    use windows::Win32::UI::WindowsAndMessaging::{GA_PARENT, GWL_STYLE, GetAncestor};
+    struct Ctx {
+        my_pid: u32,
+        seen: Vec<isize>,
+        out: Vec<String>,
+    }
+    unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> BOOL {
+        // SAFETY: `lp` points to `Ctx` for the duration of `EnumChildWindows`.
+        let ctx = unsafe { &mut *(lp.0 as *mut Ctx) };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+        if pid == ctx.my_pid || ctx.seen.contains(&(h.0 as isize)) || ctx.out.len() >= 12 {
+            return BOOL(1);
+        }
+        ctx.seen.push(h.0 as isize);
+        let own = crate::shellhost::mode::owner_of(h.0 as isize);
+        let parent = unsafe { GetAncestor(h, GA_PARENT) };
+        let parent_class = crate::shellhost::mode::owner_of(parent.0 as isize).class;
+        let mut r = RECT::default();
+        let _ = unsafe { GetWindowRect(h, &mut r) };
+        let style = unsafe { GetWindowLongPtrW(h, GWL_STYLE) } as u32;
+        let ex = unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) } as u32;
+        let shown = unsafe { IsWindowVisible(h) }.as_bool();
+        ctx.out.push(format!(
+            "{} of {} in {parent_class}: style {style:#x} ex {ex:#x}, {},{} {}x{}, {}",
+            own.class,
+            own.program,
+            r.left,
+            r.top,
+            r.right - r.left,
+            r.bottom - r.top,
+            if shown { "shown" } else { "hidden" }
+        ));
+        BOOL(1)
+    }
+    let mut ctx = Ctx { my_pid: unsafe { GetCurrentProcessId() }, seen: Vec::new(), out: Vec::new() };
+    let (parents, host) = if is_running() {
+        let layout = HostLayout::from_code(LAYOUT_CODE.load(Ordering::Acquire));
+        (vec![PROGMAN_HWND.load(Ordering::Acquire), WORKER_HWND.load(Ordering::Acquire)], format!("our host ({layout:?})"))
+    } else {
+        let shell = unsafe { GetShellWindow() };
+        (vec![shell.0 as isize, explorer_worker_hwnd().map_or(0, |w| w.0 as isize)], "Explorer's desktop".to_string())
+    };
+    ctx.out.push(host);
+    for p in parents {
+        let ph = HWND(p as *mut _);
+        if p != 0 && unsafe { IsWindow(Some(ph)) }.as_bool() {
+            unsafe {
+                let _ = EnumChildWindows(Some(ph), Some(each), LPARAM(&mut ctx as *mut Ctx as isize));
+            }
+        }
+    }
+    ctx.out
 }
 
 fn explorer_worker_hwnd() -> Option<HWND> {
@@ -958,14 +1027,16 @@ unsafe extern "system" fn worker_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 }
 
 /// The program a running process file belongs to, when it is one of the live wallpaper programs that look for the desktop's `WorkerW`:
-/// Wallpaper Engine's player (`wallpaper32.exe`, `wallpaper64.exe`) and Lively (its main program and its players all begin with
-/// `lively`). Compared without case; anything else is `None`.
+/// Wallpaper Engine's player (`wallpaper32.exe`, `wallpaper64.exe`), Lively (its main program and its players all begin with
+/// `lively`) and Welpeper Live (its program and its variants begin with `welpeper`). Compared without case; anything else is `None`.
 pub fn wallpaper_app_of(exe_name: &str) -> Option<&'static str> {
     let e = exe_name.to_ascii_lowercase();
     if e == "wallpaper32.exe" || e == "wallpaper64.exe" {
         Some("Wallpaper Engine")
     } else if e.starts_with("lively") && e.ends_with(".exe") {
         Some("Lively")
+    } else if e.starts_with("welpeper") && e.ends_with(".exe") {
+        Some("Welpeper Live")
     } else {
         None
     }
@@ -1011,6 +1082,8 @@ mod tests {
         assert_eq!(super::wallpaper_app_of("Wallpaper32.EXE"), Some("Wallpaper Engine"));
         assert_eq!(super::wallpaper_app_of("Lively.exe"), Some("Lively"));
         assert_eq!(super::wallpaper_app_of("Lively.PlayerWebView2.exe"), Some("Lively"));
+        assert_eq!(super::wallpaper_app_of("WelpeperLive.exe"), Some("Welpeper Live"));
+        assert_eq!(super::wallpaper_app_of("welpeper-live.EXE"), Some("Welpeper Live"));
         // the Steam UI of Wallpaper Engine and unrelated names are not players
         assert_eq!(super::wallpaper_app_of("wallpaperui.exe"), None);
         assert_eq!(super::wallpaper_app_of("wallpaper64.dll"), None);
